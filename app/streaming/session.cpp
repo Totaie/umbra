@@ -49,6 +49,8 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QThreadPool>
+#include <QPointer>
+#include <QThread>
 #include <QRunnable>
 #include <QReadLocker>
 #include <QSvgRenderer>
@@ -2243,7 +2245,7 @@ void Session::dispatchQtMenuAction(OverlayMenuPanel::MenuAction action)
     case OverlayMenuPanel::MenuAction::SwitchDisplayNext:
         if (m_InputHandler) {
             m_InputHandler->cycleHostDisplay();
-            refreshHostDisplays();
+            refreshHostDisplaysLater();
         }
         return;
 
@@ -2258,7 +2260,7 @@ void Session::dispatchQtMenuAction(OverlayMenuPanel::MenuAction action)
         if (m_InputHandler) {
             m_InputHandler->switchHostDisplay(
                     (int)action - (int)OverlayMenuPanel::MenuAction::SwitchDisplay0);
-            refreshHostDisplays();
+            refreshHostDisplaysLater();
         }
         return;
 
@@ -2659,7 +2661,46 @@ void Session::refreshHostDisplays()
 
     int current = 0;
     QStringList displays = http.getSwitchableDisplays(&current);
+    applyHostDisplays(displays, current);
+}
 
+void Session::refreshHostDisplaysLater()
+{
+    if (m_Computer == nullptr) {
+        return;
+    }
+
+    // After a switch the menu only needs the new tick, and the HTTPS round trip for it
+    // is a third of a second or more over the internet - long enough to feel, made on
+    // this thread. And asked straight away it could beat the switch itself to the
+    // host and bring back the old selection, which is what then made "Next" go
+    // nowhere. So: a little later, and somewhere else.
+    QPointer<Session> self(this);
+    const NvAddress address = m_Computer->activeAddress;
+    const uint16_t httpsPort = m_Computer->activeHttpsPort;
+    const QSslCertificate serverCert = m_Computer->serverCert;
+    const QString uuid = m_Computer->uuid;
+    QThreadPool::globalInstance()->start([self, address, httpsPort, serverCert, uuid]() {
+        QThread::msleep(400);
+        int current = 0;
+        QStringList displays;
+        try {
+            NvHTTP http(address, httpsPort, serverCert, true, nullptr, uuid);
+            displays = http.getSwitchableDisplays(&current);
+        }
+        catch (...) {
+            return;
+        }
+        QMetaObject::invokeMethod(qApp, [self, displays, current]() {
+            if (self) {
+                self->applyHostDisplays(displays, current);
+            }
+        }, Qt::QueuedConnection);
+    });
+}
+
+void Session::applyHostDisplays(QStringList displays, int current)
+{
     // A window pinned to its display (stream across all screens) has nothing to
     // switch: the host's selection is what the other sessions show. Nor does one
     // that spread itself across the screens from the menu, whose display is taken.

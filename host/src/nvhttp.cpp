@@ -5026,7 +5026,11 @@ namespace nvhttp {
       nlohmann::json entry = nlohmann::json::object();
       entry["index"] = (int) i;
       entry["name"] = listing.names[i];
-      if (const auto bounds = platf::display_bounds(listing.names[i])) {
+      // A virtual desktop is somewhere to switch to, not a screen to lay out a window
+      // for; it has no bounds, and clients spreading across screens skip it.
+      const bool desktop = (int) i >= listing.physical;
+      entry["kind"] = desktop ? "desktop" : "display";
+      if (const auto bounds = desktop ? std::nullopt : platf::display_bounds(listing.names[i])) {
         entry["x"] = bounds->x;
         entry["y"] = bounds->y;
         entry["width"] = bounds->width;

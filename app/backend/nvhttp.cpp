@@ -611,6 +611,11 @@ QVector<SpanScreens::HostDisplay> parseHostDisplays(const QJsonObject& response)
     const QJsonArray displays = response.value("displays").toArray();
     for (const QJsonValue& value : displays) {
         const QJsonObject entry = value.toObject();
+        // A virtual desktop is somewhere the stream can switch to, not a screen of
+        // the host to give a window of its own.
+        if (entry.value("kind").toString() == QStringLiteral("desktop")) {
+            continue;
+        }
         SpanScreens::HostDisplay display;
         display.index = entry.value("index").toInt(layout.size());
         display.name = entry.value("name").toString();

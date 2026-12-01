@@ -231,6 +231,8 @@ private:
     // Pull the host's display list so the menu can name them and Ctrl+Shift+D knows
     // where to wrap. Best effort - a host that doesn't answer just hides the submenu.
     void refreshHostDisplays();
+    void refreshHostDisplaysLater();
+    void applyHostDisplays(QStringList displays, int current);
 
     // Spread this stream across every screen, from the in-session menu: the other
     // screens get a window each, pinned to the host display that matches. Returns an

@@ -45,6 +45,9 @@ extern "C" {
 #include "logging.h"
 #include "nvenc/nvenc_base.h"
 #include "platform/common.h"
+#ifdef __linux__
+  #include "platform/linux/kwin_desktops.h"
+#endif
 #include "process.h"
 #include "sync.h"
 #include "video.h"
@@ -244,6 +247,8 @@ namespace video {
     // Detached watchdog workers can outlive ordinary static destruction during
     // process shutdown. Deliberately give the runtime fence process lifetime.
     auto &native_amf_lifecycle_gate = *new amf::lifecycle::native_runtime_gate_t();
+
+#ifdef _WIN32
 
 #ifdef _WIN32
     void release_d3d_capture_images_async(std::vector<std::shared_ptr<platf::img_t>> images) {
@@ -2720,7 +2725,35 @@ namespace video {
     // switch request. Enumerating some other way would be a list that happens to
     // look right until a display is unplugged.
     refresh_displays(encoder->platform_formats->dev_type, listing.names, listing.current);
+    listing.physical = (int) listing.names.size();
+
+#ifdef __linux__
+    // Plasma's virtual desktops after the displays. With a single monitor, listing it
+    // would only be a choice of one, so then the desktops are the whole list.
+    if (auto desktops = platf::kwin_desktops::list()) {
+      if (listing.names.size() <= 1) {
+        listing.names.clear();
+        listing.physical = 0;
+      }
+      listing.current = (int) listing.names.size() + desktops->current;
+      listing.names.insert(listing.names.end(), desktops->names.begin(), desktops->names.end());
+    }
+#endif
+
     return listing;
+  }
+
+  void request_display_switch(int index) {
+#ifdef __linux__
+    if (index >= 0) {
+      const auto listing = switchable_displays();
+      if (index >= listing.physical && index < (int) listing.names.size()) {
+        platf::kwin_desktops::activate(index - listing.physical);
+        return;
+      }
+    }
+#endif
+    mail::man->event<int>(mail::switch_display)->raise(index);
   }
 
   /**
@@ -6790,6 +6823,8 @@ namespace video {
         return platf::mem_type_e::system;
       case AV_HWDEVICE_TYPE_VIDEOTOOLBOX:
         return platf::mem_type_e::videotoolbox;
+      case AV_HWDEVICE_TYPE_VULKAN:
+        return platf::mem_type_e::vulkan;
       default:
         return platf::mem_type_e::unknown;
     }

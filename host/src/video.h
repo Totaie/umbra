@@ -438,9 +438,21 @@ namespace video {
   struct switchable_displays_t {
     std::vector<std::string> names;
     int current = 0;
+    /// Entries before this index are displays; from it on, Plasma's virtual desktops,
+    /// which a switch moves between without touching the capture. A host with one
+    /// monitor and several desktops lists only the desktops (physical is then 0).
+    int physical = 0;
   };
 
   switchable_displays_t switchable_displays();
+
+  /**
+   * @brief Switch to the entry at this index in switchable_displays().
+   *
+   * What the display shortcut ends up calling: a display goes to the capture as
+   * mail::switch_display always did, a virtual desktop to the compositor.
+   */
+  void request_display_switch(int index);
 
   struct advertised_encoder_capabilities_t {
     int hevc_mode = 0;
