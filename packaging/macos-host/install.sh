@@ -50,7 +50,7 @@ done
 [[ $EUID -eq 0 ]] || die "run this with sudo: it installs a LaunchDaemon"
 [[ -d "$app_src/Contents/MacOS" ]] || die "no UmbraHost.app at $app_src (use --app PATH)"
 major="$(sw_vers -productVersion | cut -d. -f1)"
-[[ "$major" -ge 14 ]] || die "Umbra Host needs macOS 14 or newer (this is $(sw_vers -productVersion))"
+[[ "$major" -ge 26 ]] || die "Umbra Host needs macOS 26 or newer (this is $(sw_vers -productVersion))"
 if [[ -n "$web_user" && -z "$web_password" ]] || [[ -z "$web_user" && -n "$web_password" ]]; then
   die "--web-user and --web-password go together"
 fi

@@ -17,7 +17,8 @@ jobs:
     name: macOS arm64
     runs-on: macos-26
     env:
-      MACOSX_DEPLOYMENT_TARGET: '14.2'
+      # Homebrew's libraries on the runner are built for macOS 26, so the app needs it anyway.
+      MACOSX_DEPLOYMENT_TARGET: '26.0'
     steps:
       - name: Checkout
         uses: actions/checkout@v4

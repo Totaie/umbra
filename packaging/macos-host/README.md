@@ -2,7 +2,7 @@
 
 Umbra Host runs on a Mac as a LaunchDaemon, from boot, whoever is logged in. It streams whichever
 session is on the screen, so you can sign in at the login window remotely, and it follows logins,
-logouts and fast user switching. Built for Apple silicon on macOS 14 or newer.
+logouts and fast user switching. Built for Apple silicon on macOS 26 (Tahoe) or newer.
 
 ## Install or update
 
