@@ -198,7 +198,38 @@ namespace system_tray {
     }
     tray_action_cv.notify_one();
 #else
-    fn();
+    // Not on the caller's thread: tray_update() waits for the GTK loop, and that loop
+    // shows the notification, which is a D-Bus call with a 25 second timeout. With the
+    // desktop's notification service busy or hung, every connection sat out that
+    // timeout before the client got an answer. One worker, so updates keep their order.
+    static std::mutex queue_mutex;
+    static std::condition_variable queue_cv;
+    static std::queue<std::function<void()>> queue;
+    static std::once_flag worker_started;
+    std::call_once(worker_started, [] {
+      std::thread([] {
+        platf::set_thread_name("tray-update");
+        while (true) {
+          std::function<void()> action;
+          {
+            std::unique_lock lock(queue_mutex);
+            queue_cv.wait(lock, [] {
+              return !queue.empty();
+            });
+            action = std::move(queue.front());
+            queue.pop();
+          }
+          if (tray_initialized.load()) {
+            action();
+          }
+        }
+      }).detach();
+    });
+    {
+      std::lock_guard lock(queue_mutex);
+      queue.emplace(std::forward<Fn>(fn));
+    }
+    queue_cv.notify_one();
 #endif
   }
 
