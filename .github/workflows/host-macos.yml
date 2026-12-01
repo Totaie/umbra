@@ -87,6 +87,8 @@ jobs:
             rm "$macos/UmbraHost"
             mv "$macos/$target" "$macos/UmbraHost"
           fi
+          # The install leaves a second, versioned copy beside it; nothing runs that one.
+          find "$macos" -name 'UmbraHost-*' -delete
           ls -la "$macos"
           test -x "$macos/UmbraHost" && test ! -L "$macos/UmbraHost"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist"
