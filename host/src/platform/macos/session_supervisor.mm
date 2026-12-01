@@ -228,6 +228,9 @@ namespace platf::macos {
     struct supervisor_t {
       std::string exe;
       std::vector<std::string> worker_args;
+      /// Join a user's session the way the login window's is joined (bsexec on its loginwindow)
+      /// instead of with launchctl asuser.
+      bool user_spawn_bsexec = false;
 
       pid_t worker = -1;
       session_t worker_session;
@@ -265,11 +268,16 @@ namespace platf::macos {
           }
           args = {"/bin/launchctl", "bsexec", std::to_string(*loginwindow), exe};
         } else {
-          if (!loginwindow_for(session.uid)) {
+          auto loginwindow = loginwindow_for(session.uid);
+          if (!loginwindow) {
             log("%s is still starting; waiting", session.describe().c_str());
             return false;
           }
-          args = {"/bin/launchctl", "asuser", std::to_string(session.uid), exe};
+          if (user_spawn_bsexec) {
+            args = {"/bin/launchctl", "bsexec", std::to_string(*loginwindow), exe};
+          } else {
+            args = {"/bin/launchctl", "asuser", std::to_string(session.uid), exe};
+          }
         }
         args.insert(args.end(), worker_args.begin(), worker_args.end());
 
@@ -487,6 +495,10 @@ namespace platf::macos {
       }
       if (arg == "--allow-sleep") {
         allow_sleep = true;
+        continue;
+      }
+      if (arg == "--user-session-via-bsexec") {
+        supervisor.user_spawn_bsexec = true;
         continue;
       }
       // Anything else goes to the host, e.g. a config file path.

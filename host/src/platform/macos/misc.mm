@@ -61,7 +61,37 @@ namespace platf {
     return screen_capture_allowed;
   }
 
+  namespace {
+    /// Says which login session this host is in and what it can reach there, for the log: when
+    /// capture or input fails under the LaunchDaemon, this is the first thing to look at.
+    void log_session() {
+      const char *supervised = getenv("UMBRA_HOST_SESSION");
+      BOOST_LOG(info) << "macOS session: "sv << (supervised ? supervised : "not supervised")
+                      << ", running as uid "sv << geteuid();
+
+      CFDictionaryRef session = CGSessionCopyCurrentDictionary();
+      if (session == nullptr) {
+        BOOST_LOG(error) << "This process has no window server session: it can't capture the screen or send input. "
+                            "Under the LaunchDaemon, see /Library/Logs/Umbra Host/supervisor.log"sv;
+        return;
+      }
+      auto flag = [&](CFStringRef key) {
+        auto value = (CFBooleanRef) CFDictionaryGetValue(session, key);
+        return value != nullptr && CFBooleanGetValue(value);
+      };
+      char user[256] = "?";
+      if (auto name = (CFStringRef) CFDictionaryGetValue(session, kCGSessionUserNameKey)) {
+        CFStringGetCString(name, user, sizeof user, kCFStringEncodingUTF8);
+      }
+      BOOST_LOG(info) << "Window server session: user "sv << user
+                      << ", on console: "sv << (flag(kCGSessionOnConsoleKey) ? "yes"sv : "no"sv)
+                      << ", login done: "sv << (flag(kCGSessionLoginDoneKey) ? "yes"sv : "no"sv);
+      CFRelease(session);
+    }
+  }  // namespace
+
   std::unique_ptr<deinit_t> init() {
+    log_session();
     // This will generate a warning about CGPreflightScreenCaptureAccess and
     // CGRequestScreenCaptureAccess being unavailable before macOS 10.15, but
     // we have a guard to prevent it from being called on those earlier systems.
@@ -86,6 +116,13 @@ namespace platf {
       return nullptr;
     }
 #pragma clang diagnostic pop
+    // Input needs Accessibility (event posting). Without it the picture streams but clicks and
+    // keys do nothing, so say so plainly and ask, rather than fail.
+    if (!CGPreflightPostEventAccess()) {
+      BOOST_LOG(error) << "No permission to send input: allow Umbra Host in System Settings > Privacy & Security > Accessibility"sv;
+      CGRequestPostEventAccess();
+    }
+
     // Record that we determined that we have the screen capture permission.
     screen_capture_allowed = true;
     return std::make_unique<deinit_t>();
