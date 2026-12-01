@@ -1,0 +1,10 @@
+[Unit]
+Description=Umbra Host: build and install updates, restart when nobody is streaming
+After=network-online.target
+
+[Service]
+Type=oneshot
+Nice=15
+IOSchedulingClass=idle
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+ExecStart=%h/src/umbra/scripts/linux-host-update.sh auto
