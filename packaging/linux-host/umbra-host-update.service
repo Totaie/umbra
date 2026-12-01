@@ -7,4 +7,4 @@ Type=oneshot
 Nice=15
 IOSchedulingClass=idle
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
-ExecStart=%h/src/umbra/scripts/linux-host-update.sh auto
+ExecStart=%h/src/umbra-linux/scripts/linux-host-update.sh auto

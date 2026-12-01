@@ -12,6 +12,11 @@ Set up once, from the checkout:
     systemctl --user daemon-reload
     systemctl --user enable --now umbra-host.service umbra-host-update.timer
 
+The update service runs the script from `~/src/umbra-linux`, a checkout (or `git
+worktree`) kept on the branch the host should follow; edit `umbra-host-update.service`
+if yours is elsewhere. Don't point it at a checkout you switch branches in: it builds
+whatever is checked out.
+
 After that it keeps itself current: every hour the timer fetches the branch, and when
 there is something new builds and installs it, then restarts the host the next time
 nobody is streaming from it. `scripts/linux-host-update.sh status` says what is

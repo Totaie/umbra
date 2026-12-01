@@ -20,7 +20,8 @@
 set -u
 
 SRC=${UMBRA_SRC:-$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)}
-BUILD=${UMBRA_HOST_BUILD:-$HOME/src/umbra-host-build}
+# Next to the checkout, so two checkouts never share (and fight over) one build.
+BUILD=${UMBRA_HOST_BUILD:-$SRC-host-build}
 PREFIX=$HOME/.local/opt/umbra-host
 BUILDS=$HOME/.local/opt/umbra-host-builds
 STATE=$HOME/.local/state/umbra-host
@@ -69,6 +70,16 @@ l = os.environ.get("LIST", "")
 print(json.dumps({"list": [l] if l else []}))'
 }
 
+# glad's generator wants jinja2, which Arch's system Python doesn't have and won't let
+# pip install into. A venv of our own, made the first time it's needed.
+PYVENV=$HOME/.local/share/umbra-host-pyvenv
+python_for_build() {
+  if [ ! -x "$PYVENV/bin/python" ] || ! "$PYVENV/bin/python" -c 'import jinja2' 2>/dev/null; then
+    python3 -m venv "$PYVENV" >>"$LOG" 2>&1 && "$PYVENV/bin/pip" -q install jinja2 setuptools >>"$LOG" 2>&1 || return 1
+  fi
+  echo "$PYVENV/bin/python"
+}
+
 configure() {
   # Version and commit go in through the environment; host/cmake/prep/build_version.cmake
   # reads them, and without them the host calls itself 0.0.0.
@@ -78,9 +89,12 @@ configure() {
     env "${env[@]}" cmake -S "$SRC/host" -B "$BUILD" >>"$LOG" 2>&1
   else
     env "${env[@]}" cmake -S "$SRC/host" -B "$BUILD" -G Ninja \
-      -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX" -DGLAD_SKIP_PIP_INSTALL=ON -DPython_EXECUTABLE="$(python_for_build)" \
       -DBUILD_DOCS=OFF -DBUILD_TESTS=OFF -DSUNSHINE_ENABLE_CUDA=OFF -DSUNSHINE_ENABLE_WEBRTC=OFF \
       -DSUNSHINE_ENABLE_KWIN=ON -DSUNSHINE_ENABLE_PORTAL=ON -DSUNSHINE_ENABLE_VULKAN=ON \
+      -DSUNSHINE_SYSTEM_VULKAN_HEADERS=ON -DSUNSHINE_ASSETS_DIR=share/sunshine \
+      -DSUNSHINE_EXECUTABLE_PATH="$PREFIX/bin/sunshine" \
+      -DSUNSHINE_REPO_OWNER=Totaie -DSUNSHINE_REPO_NAME=umbra \
       -DSUNSHINE_PUBLISHER_NAME="Umbra Project" >>"$LOG" 2>&1
   fi
 }
