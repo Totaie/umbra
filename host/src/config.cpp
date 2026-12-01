@@ -896,7 +896,10 @@ namespace config {
     },  // vaapi
 
     {
-      2,  // vk.tune (default: ll - low latency)
+      // ull, not ll: on NVIDIA, hevc_vulkan at a native 1920x1080 with any other tune
+      // turned about every fifth P-frame solid black - the flicker. ull is also the
+      // lowest-latency tune, which is what a remote desktop wants anyway.
+      3,  // vk.tune (default: ull - ultra low latency)
       2,  // vk.rc_mode (default: cbr)
     },  // vk
 

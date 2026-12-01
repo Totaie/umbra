@@ -391,6 +391,9 @@ namespace vk {
       alloc_ci.commandBufferCount = CMD_RING_SIZE;
       VK_CHECK_BOOL(vkAllocateCommandBuffers(vk_dev.dev, &alloc_ci, cmd.ring.data()));
 
+      VkFenceCreateInfo fence_ci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+      VK_CHECK_BOOL(vkCreateFence(vk_dev.dev, &fence_ci, nullptr, &cmd.done));
+
       return true;
     }
 
@@ -720,11 +723,13 @@ namespace vk {
       VkImageMemoryBarrier src_barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
       src_barrier.srcAccessMask = 0;
       src_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-      src_barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+      // GENERAL from the foreign queue family: what a DMA-BUF imported from another
+      // API is in. UNDEFINED let the driver treat the frame's contents as discardable.
+      src_barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
       src_barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
       src_barrier.image = src.image;
       src_barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-      src_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+      src_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
       src_barrier.dstQueueFamilyIndex = vk_dev.compute_qf;
 
       vkCmdPipelineBarrier(cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &src_barrier);
@@ -807,11 +812,22 @@ namespace vk {
       submit.signalSemaphoreCount = sem_count;
       submit.pSignalSemaphores = signal_sems.data();
 
-      auto res = vkQueueSubmit(vk_dev.compute_queue, 1, &submit, VK_NULL_HANDLE);
+      auto res = vkQueueSubmit(vk_dev.compute_queue, 1, &submit, cmd.done);
 
       if (res != VK_SUCCESS) {
         BOOST_LOG(error) << "vkQueueSubmit failed: " << res;
         return -1;
+      }
+
+      // Wait for the conversion to have run before handing the frame on. Otherwise the
+      // next frame rewrites the one descriptor set - and retires the image this one
+      // reads - while this dispatch may still be queued behind the encoder's semaphore,
+      // which Vulkan leaves undefined. The dispatch is well under a millisecond, and the
+      // frame it waits behind has to be encoded before this one anyway.
+      res = vkWaitForFences(vk_dev.dev, 1, &cmd.done, VK_TRUE, 100'000'000ull);
+      vkResetFences(vk_dev.dev, 1, &cmd.done);
+      if (res != VK_SUCCESS) {
+        BOOST_LOG(warning) << "Vulkan conversion didn't finish in 100 ms: " << res;
       }
 
       // Update frame layouts for FFmpeg
@@ -891,6 +907,10 @@ namespace vk {
       destroy_cursor_image();
       if (cmd.pool) {
         vkDestroyCommandPool(vk_dev.dev, cmd.pool, nullptr);
+        if (cmd.done) {
+          vkDestroyFence(vk_dev.dev, cmd.done, nullptr);
+          cmd.done = VK_NULL_HANDLE;
+        }
       }
       if (compute.sampler) {
         vkDestroySampler(vk_dev.dev, compute.sampler, nullptr);
@@ -959,6 +979,8 @@ namespace vk {
       VkCommandPool pool = VK_NULL_HANDLE;
       std::array<VkCommandBuffer, CMD_RING_SIZE> ring = {};
       int ring_idx = 0;
+      // Signalled when a conversion has run; convert() waits on it before returning.
+      VkFence done = VK_NULL_HANDLE;
     };
 
     cmd_submission_t cmd = {};
