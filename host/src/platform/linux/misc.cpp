@@ -1194,6 +1194,11 @@ namespace platf {
       return kms_display_names(hwdevice_type);
     }
 #endif
+#ifdef SUNSHINE_BUILD_KWIN
+    if (sources[source::KWIN]) {
+      return kwin_display_names();
+    }
+#endif
 #ifdef SUNSHINE_BUILD_X11
     if (sources[source::X11]) {
       return x11_display_names();
@@ -1202,11 +1207,6 @@ namespace platf {
 #ifdef SUNSHINE_BUILD_PORTAL
     if (sources[source::PORTAL]) {
       return portal_display_names();
-    }
-#endif
-#ifdef SUNSHINE_BUILD_KWIN
-    if (sources[source::KWIN]) {
-      return kwin_display_names();
     }
 #endif
     return {};
@@ -1253,6 +1253,12 @@ namespace platf {
       return wl_display(hwdevice_type, display_name, config);
     }
 #endif
+#ifdef SUNSHINE_BUILD_KWIN
+    if (sources[source::KWIN]) {
+      BOOST_LOG(info) << "Screencasting with KWin ScreenCast"sv;
+      return kwin_display(hwdevice_type, display_name, config);
+    }
+#endif
 #ifdef SUNSHINE_BUILD_X11
     if (sources[source::X11]) {
       BOOST_LOG(info) << "Screencasting with X11"sv;
@@ -1263,12 +1269,6 @@ namespace platf {
     if (sources[source::PORTAL]) {
       BOOST_LOG(info) << "Screencasting with XDG portal"sv;
       return portal_display(hwdevice_type, display_name, config);
-    }
-#endif
-#ifdef SUNSHINE_BUILD_KWIN
-    if (sources[source::KWIN]) {
-      BOOST_LOG(info) << "Screencasting with KWin ScreenCast"sv;
-      return kwin_display(hwdevice_type, display_name, config);
     }
 #endif
 
@@ -1312,6 +1312,15 @@ namespace platf {
       sources[source::WAYLAND] = true;
     }
 #endif
+#ifdef SUNSHINE_BUILD_KWIN
+    // On Plasma, KWin's own screencast before KMS and the portal: it needs no
+    // CAP_SYS_ADMIN, and unlike the portal it never puts a permission dialog on the
+    // host's screen - which nobody is there to answer when the whole point is that
+    // they are connecting from somewhere else.
+    if (((config::video.capture.empty() && sources.none()) || config::video.capture == "kwin") && verify_kwin()) {
+      sources[source::KWIN] = true;
+    }
+#endif
 #ifdef SUNSHINE_BUILD_DRM
     if (((config::video.capture.empty() && sources.none()) || config::video.capture == "kms") && verify_kms()) {
       sources[source::KMS] = true;
@@ -1325,13 +1334,8 @@ namespace platf {
     }
 #endif
 #ifdef SUNSHINE_BUILD_PORTAL
-    if ((config::video.capture.empty() || config::video.capture == "portal") && verify_portal()) {
+    if (((config::video.capture.empty() && !sources[source::KWIN]) || config::video.capture == "portal") && verify_portal()) {
       sources[source::PORTAL] = true;
-    }
-#endif
-#ifdef SUNSHINE_BUILD_KWIN
-    if (((config::video.capture.empty() && sources.none()) || config::video.capture == "kwin") && verify_kwin()) {
-      sources[source::KWIN] = true;
     }
 #endif
 
