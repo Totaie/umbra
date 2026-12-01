@@ -10,6 +10,7 @@
 #include <gio/gunixfdlist.h>
 #include <libdrm/drm_fourcc.h>
 #include <pipewire/pipewire.h>
+#include <spa/buffer/meta.h>
 #include <spa/param/video/format-utils.h>
 #include <spa/param/video/type-info.h>
 #include <spa/pod/builder.h>
@@ -17,6 +18,7 @@
 // local includes
 #include "cuda.h"
 #include "graphics.h"
+#include "src/globals.h"
 #include "src/main.h"
 #include "src/platform/common.h"
 #include "src/video.h"
@@ -34,6 +36,16 @@ namespace {
   constexpr int MAX_PARAMS = 200;
   constexpr int MAX_DMABUF_FORMATS = 200;
   constexpr int MAX_DMABUF_MODIFIERS = 200;
+
+  // Room for the pointer in each buffer's cursor metadata. KWin sizes the bitmap to the
+  // cursor theme at the output's scale, so 256x256 covers a large theme at 2x; the
+  // client draws at most 256x256 anyway.
+  constexpr int CURSOR_BITMAP_DEFAULT = 64;
+  constexpr int CURSOR_BITMAP_MAX = 256;
+
+  constexpr int cursor_meta_size(int w, int h) {
+    return (int) (sizeof(struct spa_meta_cursor) + sizeof(struct spa_meta_bitmap) + w * h * 4);
+  }
 }  // namespace
 
 using namespace std::literals;
@@ -65,6 +77,26 @@ namespace pipewire {
     std::string err_msg;
   };
 
+  /**
+   * @brief The pointer as the compositor last described it in buffer metadata.
+   *
+   * The portal is asked for the cursor as metadata rather than painted into the
+   * frames, so it can be left out of the video when the client draws its own and
+   * blended in by the encoder when it doesn't. `pixels` is BGRA8888, straight from
+   * the compositor's bitmap; `serial` changes whenever the bitmap does.
+   */
+  struct cursor_state_t {
+    bool visible = false;
+    int x = 0;  ///< Hotspot position within the stream
+    int y = 0;
+    int hotspot_x = 0;
+    int hotspot_y = 0;
+    int width = 0;
+    int height = 0;
+    std::uint64_t serial = 0;
+    std::vector<std::uint8_t> pixels;
+  };
+
   struct stream_data_t {
     struct pw_stream *stream;
     struct spa_hook stream_listener;
@@ -76,6 +108,11 @@ namespace pipewire {
     std::condition_variable frame_cv;
     size_t local_stride = 0;
     bool frame_ready = false;
+    cursor_state_t cursor;
+    // Set while the encoder paints the pointer into the video; then a pointer that
+    // only moved is still a new frame. Otherwise only a new shape or a pointer
+    // appearing or disappearing is worth waking the capture for.
+    std::atomic<bool> composite_cursor {false};
     // Two distinct memory pools
     std::vector<uint8_t> buffer_a;
     std::vector<uint8_t> buffer_b;
@@ -345,6 +382,32 @@ namespace pipewire {
       pw_thread_loop_unlock(loop);
     }
 
+    void set_composite_cursor(bool composite) {
+      stream_data.composite_cursor.store(composite, std::memory_order_relaxed);
+    }
+
+    /**
+     * @brief The pointer as last reported; the pixels are copied only when they differ
+     * from the bitmap `have_serial` names, which is almost always not.
+     */
+    cursor_state_t cursor(std::uint64_t have_serial) {
+      std::scoped_lock lock(stream_data.frame_mutex);
+      cursor_state_t out;
+      const auto &cursor = stream_data.cursor;
+      out.visible = cursor.visible;
+      out.x = cursor.x;
+      out.y = cursor.y;
+      out.hotspot_x = cursor.hotspot_x;
+      out.hotspot_y = cursor.hotspot_y;
+      out.width = cursor.width;
+      out.height = cursor.height;
+      out.serial = cursor.serial;
+      if (cursor.serial != have_serial) {
+        out.pixels = cursor.pixels;
+      }
+      return out;
+    }
+
     void set_negotiate_maxframerate(bool negotiate_maxframerate) {
       negotiate_maxframerate_ = negotiate_maxframerate;
     }
@@ -459,12 +522,129 @@ namespace pipewire {
       }
     }
 
+    /**
+     * @brief A buffer that carries no picture: only metadata (the pointer moved).
+     *
+     * With the cursor as metadata the compositor sends one of these whenever the
+     * pointer changes and nothing else did. Treating it as a frame would replace the
+     * last real picture with an empty one.
+     */
+    static bool is_cursor_only(const struct pw_buffer *b) {
+      const auto *chunk = b->buffer->datas[0].chunk;
+      return chunk == nullptr || chunk->size == 0 || (chunk->flags & SPA_CHUNK_FLAG_CORRUPTED);
+    }
+
+    /**
+     * @brief Copy a bitmap from the compositor into BGRA8888.
+     * @return false for a pixel format this doesn't know.
+     */
+    static bool copy_cursor_bitmap(const struct spa_meta_bitmap *bitmap, std::vector<std::uint8_t> &out) {
+      // Source byte that ends up in B, G, R and A.
+      int order[4];
+      switch (bitmap->format) {
+        case SPA_VIDEO_FORMAT_BGRA:
+          order[0] = 0, order[1] = 1, order[2] = 2, order[3] = 3;
+          break;
+        case SPA_VIDEO_FORMAT_RGBA:
+          order[0] = 2, order[1] = 1, order[2] = 0, order[3] = 3;
+          break;
+        case SPA_VIDEO_FORMAT_ARGB:
+          order[0] = 3, order[1] = 2, order[2] = 1, order[3] = 0;
+          break;
+        case SPA_VIDEO_FORMAT_ABGR:
+          order[0] = 1, order[1] = 2, order[2] = 3, order[3] = 0;
+          break;
+        default:
+          return false;
+      }
+
+      const int w = (int) bitmap->size.width;
+      const int h = (int) bitmap->size.height;
+      const int stride = bitmap->stride > 0 ? bitmap->stride : w * 4;
+      const auto *src = SPA_PTROFF(bitmap, bitmap->offset, const std::uint8_t);
+
+      out.resize((std::size_t) w * h * 4);
+      for (int y = 0; y < h; ++y) {
+        const auto *row = src + (std::size_t) y * stride;
+        auto *dst = out.data() + (std::size_t) y * w * 4;
+        for (int x = 0; x < w; ++x, row += 4, dst += 4) {
+          dst[0] = row[order[0]];
+          dst[1] = row[order[1]];
+          dst[2] = row[order[2]];
+          dst[3] = row[order[3]];
+        }
+      }
+      return true;
+    }
+
+    /**
+     * @brief Take the pointer from a buffer's cursor metadata. Call with frame_mutex held.
+     * @param[out] moved Set when the pointer is somewhere new.
+     * @return true when its shape changed or it appeared or disappeared.
+     */
+    static bool read_cursor(stream_data_t *d, struct spa_buffer *buf, bool &moved) {
+      auto *meta = static_cast<struct spa_meta_cursor *>(
+        spa_buffer_find_meta_data(buf, SPA_META_Cursor, sizeof(struct spa_meta_cursor))
+      );
+      if (!meta) {
+        return false;
+      }
+
+      auto &cursor = d->cursor;
+      if (!spa_meta_cursor_is_valid(meta)) {
+        // No pointer over this output (it is on another one, or hidden).
+        if (cursor.visible) {
+          cursor.visible = false;
+          return true;
+        }
+        return false;
+      }
+
+      bool changed = !cursor.visible;
+      cursor.visible = true;
+
+      if (meta->bitmap_offset >= sizeof(*meta)) {
+        const auto *bitmap = SPA_PTROFF(meta, meta->bitmap_offset, const struct spa_meta_bitmap);
+        if (bitmap->size.width > 0 && bitmap->size.height > 0 && bitmap->offset >= sizeof(*bitmap) &&
+            bitmap->size.width <= CURSOR_BITMAP_MAX * 2 && bitmap->size.height <= CURSOR_BITMAP_MAX * 2 &&
+            copy_cursor_bitmap(bitmap, cursor.pixels)) {
+          cursor.width = (int) bitmap->size.width;
+          cursor.height = (int) bitmap->size.height;
+          cursor.hotspot_x = meta->hotspot.x;
+          cursor.hotspot_y = meta->hotspot.y;
+          ++cursor.serial;
+          changed = true;
+        }
+      }
+
+      if (meta->position.x != cursor.x || meta->position.y != cursor.y) {
+        cursor.x = meta->position.x;
+        cursor.y = meta->position.y;
+        moved = true;
+      }
+
+      return changed;
+    }
+
     static void on_process(void *user_data) {
       const auto d = static_cast<struct stream_data_t *>(user_data);
       struct pw_buffer *b = nullptr;
+      bool cursor_changed = false;
+      bool cursor_moved = false;
 
-      // 1. Drain the queue: Always grab the most recent buffer
+      // 1. Drain the queue: Always grab the most recent buffer with a picture in it,
+      // taking the pointer from every one of them on the way.
       while (struct pw_buffer *aux = pw_stream_dequeue_buffer(d->stream)) {
+        {
+          std::scoped_lock lock(d->frame_mutex);
+          cursor_changed |= read_cursor(d, aux->buffer, cursor_moved);
+        }
+
+        if (is_cursor_only(aux)) {
+          pw_stream_queue_buffer(d->stream, aux);
+          continue;
+        }
+
         if (b) {
           pw_stream_queue_buffer(d->stream, b);  // Return the older, unused buffer
         }
@@ -472,6 +652,17 @@ namespace pipewire {
       }
 
       if (!b) {
+        // Only the pointer changed. Present the last picture again when the pointer
+        // is painted into it (it moved within the frame), or when the client needs
+        // to hear about a new shape; a bare move the client draws itself is none of
+        // the video's business.
+        if (cursor_changed || (cursor_moved && d->composite_cursor.load(std::memory_order_relaxed))) {
+          std::scoped_lock lock(d->frame_mutex);
+          if (d->current_buffer) {
+            d->frame_ready = true;
+            d->frame_cv.notify_one();
+          }
+        }
         return;
       }
 
@@ -579,7 +770,7 @@ namespace pipewire {
 
       // Ack the buffer type and metadata
       std::array<uint8_t, SPA_POD_BUFFER_SIZE> buffer;
-      std::array<const struct spa_pod *, 3> params;
+      std::array<const struct spa_pod *, 4> params;
       int n_params = 0;
       struct spa_pod_builder pod_builder = SPA_POD_BUILDER_INIT(buffer.data(), buffer.size());
       auto buffer_param = static_cast<const struct spa_pod *>(spa_pod_builder_add_object(&pod_builder, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers, SPA_PARAM_BUFFERS_dataType, SPA_POD_Int(buffer_types)));
@@ -591,6 +782,9 @@ namespace pipewire {
       int videoDamageRegionCount = 16;
       auto damage_param = static_cast<const struct spa_pod *>(spa_pod_builder_add_object(&pod_builder, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type, SPA_POD_Id(SPA_META_VideoDamage), SPA_PARAM_META_size, SPA_POD_CHOICE_RANGE_Int(sizeof(struct spa_meta_region) * videoDamageRegionCount, sizeof(struct spa_meta_region) * 1, sizeof(struct spa_meta_region) * videoDamageRegionCount)));
       params[n_params] = damage_param;
+      n_params++;
+      auto cursor_param = static_cast<const struct spa_pod *>(spa_pod_builder_add_object(&pod_builder, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Cursor), SPA_PARAM_META_size, SPA_POD_CHOICE_RANGE_Int(cursor_meta_size(CURSOR_BITMAP_DEFAULT, CURSOR_BITMAP_DEFAULT), cursor_meta_size(1, 1), cursor_meta_size(CURSOR_BITMAP_MAX, CURSOR_BITMAP_MAX))));
+      params[n_params] = cursor_param;
       n_params++;
 
       pw_stream_update_params(d->stream, params.data(), n_params);
@@ -759,8 +953,89 @@ namespace pipewire {
       return 0;
     }
 
+    /**
+     * @brief Put the pointer where it belongs: into the frame for the encoder to blend,
+     * or out to the client as a shape it draws itself.
+     *
+     * Mirrors what kmsgrab does with the hardware cursor plane, so the encoders that
+     * already blend that cursor (Vulkan, VA-API) blend this one the same way.
+     */
+    void apply_cursor(egl::img_descriptor_t *img, bool show_cursor) {
+      auto cursor = pipewire.cursor(cursor_serial);
+      if (cursor.serial != cursor_serial) {
+        cursor_serial = cursor.serial;
+        cursor_pixels = std::move(cursor.pixels);
+      }
+
+      // Only a DMA-BUF frame leaves img->data free for the cursor; a memory frame's
+      // pixels live there.
+      const bool can_blend = img->sd.fds[0] >= 0;
+      if (show_cursor && can_blend && cursor.visible && cursor.width > 0 && !cursor_pixels.empty()) {
+        if (img->serial != cursor_serial) {
+          img->buffer = cursor_pixels;
+          img->serial = cursor_serial;
+        }
+        img->x = cursor.x - cursor.hotspot_x;
+        img->y = cursor.y - cursor.hotspot_y;
+        img->src_w = cursor.width;
+        img->src_h = cursor.height;
+        img->width = cursor.width;
+        img->height = cursor.height;
+        img->pixel_pitch = 4;
+        img->row_pitch = img->pixel_pitch * img->width;
+        img->data = img->buffer.data();
+      } else if (can_blend) {
+        img->data = nullptr;
+      }
+
+      if (!show_cursor) {
+        publish_cursor_shape(cursor);
+      }
+    }
+
+    /**
+     * @brief Tell clients that draw the pointer themselves what it looks like now.
+     *
+     * Sent when the bitmap changes, when the pointer appears or disappears, and when
+     * a client asks for the current one (cursor_shape_refresh_epoch); never for a
+     * move, which the client knows about before the host does.
+     */
+    void publish_cursor_shape(const cursor_state_t &cursor) {
+      const bool visible = cursor.visible;
+      const auto epoch = cursor_shape_refresh_epoch.load(std::memory_order_acquire);
+      const bool refresh = epoch != published_epoch;
+      const bool new_shape = cursor_serial != published_serial;
+      if (!refresh && !new_shape && visible == published_visible) {
+        return;
+      }
+
+      published_epoch = epoch;
+      published_visible = visible;
+
+      platf::cursor_shape_t shape;
+      shape.visible = visible;
+      if ((refresh || new_shape) && !cursor_pixels.empty() &&
+          cursor.width <= CURSOR_BITMAP_MAX && cursor.height <= CURSOR_BITMAP_MAX) {
+        published_serial = cursor_serial;
+        shape.shape_id = ++published_shape_id;
+        shape.width = (std::uint16_t) cursor.width;
+        shape.height = (std::uint16_t) cursor.height;
+        shape.hotspot_x = (std::int16_t) cursor.hotspot_x;
+        shape.hotspot_y = (std::int16_t) cursor.hotspot_y;
+        shape.has_shape = true;
+        shape.pixels = cursor_pixels;
+      } else {
+        // Visibility only: the client keeps drawing what it already has.
+        shape.shape_id = published_shape_id;
+      }
+      BOOST_LOG(debug) << "[pipewire] Pointer for the client: "sv << (visible ? "shown"sv : "hidden"sv)
+                       << (shape.has_shape ? " with a new "sv : ""sv)
+                       << (shape.has_shape ? std::to_string(shape.width) + "x" + std::to_string(shape.height) + " shape" : ""s);
+      mail::man->event<platf::cursor_shape_t>(mail::cursor_shape)->raise(std::move(shape));
+    }
+
     platf::capture_e snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool show_cursor) {
-      // FIXME: show_cursor is ignored
+      pipewire.set_composite_cursor(show_cursor);
       auto deadline = std::chrono::steady_clock::now() + timeout;
       int retries = 0;
 
@@ -775,12 +1050,16 @@ namespace pipewire {
 
         auto *img_egl = static_cast<egl::img_descriptor_t *>(img_out.get());
         img_egl->reset();
+        // A recycled image may still point at the pointer it carried last time; that
+        // must not pass for a memory frame below.
+        img_egl->data = nullptr;
         pipewire.fill_img(img_egl);
 
         // Check if we got valid data (either DMA-BUF fd or memory pointer), then filter duplicates
         if ((img_egl->sd.fds[0] >= 0 || img_egl->data != nullptr) && !is_buffer_redundant(img_egl)) {
           // Update frame metadata
           update_metadata(img_egl, retries);
+          apply_cursor(img_egl, show_cursor);
           return platf::capture_e::ok;
         }
 
@@ -958,6 +1237,14 @@ namespace pipewire {
     }
 
   private:
+    // The pointer bitmap as last copied out of the stream, and what clients were last told.
+    std::uint64_t cursor_serial = 0;
+    std::vector<std::uint8_t> cursor_pixels;
+    std::uint64_t published_serial = 0;
+    std::uint32_t published_shape_id = 0;
+    std::uint32_t published_epoch = std::numeric_limits<std::uint32_t>::max();
+    bool published_visible = false;
+
     bool is_buffer_redundant(const egl::img_descriptor_t *img) {
       // Check for corrupted frame
       if (img->pw_flags.has_value() && (img->pw_flags.value() & SPA_CHUNK_FLAG_CORRUPTED)) {

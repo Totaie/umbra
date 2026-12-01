@@ -9,6 +9,9 @@ namespace {
   // Portal configuration constants
   constexpr uint32_t SOURCE_TYPE_MONITOR = 1;
   constexpr uint32_t CURSOR_MODE_EMBEDDED = 2;
+  // The pointer as buffer metadata instead of in the picture, so the host can leave
+  // it out for a client that draws its own (pipewire.cpp blends it back in otherwise).
+  constexpr uint32_t CURSOR_MODE_METADATA = 4;
 
   constexpr uint32_t PERSIST_FORGET = 0;
   constexpr uint32_t PERSIST_WHILE_RUNNING = 1;
@@ -391,6 +394,35 @@ namespace portal {
       return 0;
     }
 
+    /**
+     * @brief Metadata when the portal offers it, the pointer in the picture otherwise.
+     */
+    uint32_t preferred_cursor_mode() {
+      g_autoptr(GVariant) reply = g_dbus_connection_call_sync(
+        conn,
+        PORTAL_NAME,
+        PORTAL_PATH,
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        g_variant_new("(ss)", SCREENCAST_IFACE, "AvailableCursorModes"),
+        G_VARIANT_TYPE("(v)"),
+        G_DBUS_CALL_FLAGS_NONE,
+        -1,
+        nullptr,
+        nullptr
+      );
+      if (reply) {
+        g_autoptr(GVariant) value = nullptr;
+        g_variant_get(reply, "(v)", &value);
+        if (value && g_variant_is_of_type(value, G_VARIANT_TYPE_UINT32) &&
+            (g_variant_get_uint32(value) & CURSOR_MODE_METADATA)) {
+          return CURSOR_MODE_METADATA;
+        }
+      }
+      BOOST_LOG(info) << "[portalgrab] Portal can't send the pointer separately; it will be part of the picture"sv;
+      return CURSOR_MODE_EMBEDDED;
+    }
+
     int select_screencast_sources(GMainLoop *loop, const gchar *session_path, bool persist) {
       dbus_response_t response = {
         nullptr,
@@ -404,7 +436,7 @@ namespace portal {
       g_variant_builder_open(&builder, G_VARIANT_TYPE("a{sv}"));
       g_variant_builder_add(&builder, "{sv}", "handle_token", g_variant_new_string(request_token));
       g_variant_builder_add(&builder, "{sv}", "types", g_variant_new_uint32(SOURCE_TYPE_MONITOR));
-      g_variant_builder_add(&builder, "{sv}", "cursor_mode", g_variant_new_uint32(CURSOR_MODE_EMBEDDED));
+      g_variant_builder_add(&builder, "{sv}", "cursor_mode", g_variant_new_uint32(preferred_cursor_mode()));
       g_variant_builder_add(&builder, "{sv}", "multiple", g_variant_new_boolean(TRUE));
       if (persist) {
         g_variant_builder_add(&builder, "{sv}", "persist_mode", g_variant_new_uint32(PERSIST_UNTIL_REVOKED));

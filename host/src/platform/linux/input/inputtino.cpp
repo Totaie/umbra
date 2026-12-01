@@ -114,6 +114,9 @@ namespace platf {
     // TODO: if has_uinput
     caps |= platform_caps::pen_touch;
 
+    // The PipeWire capture sends the pointer's shape for a client to draw itself.
+    caps |= platform_caps::cursor_shape;
+
     // We support controller touchpad input only when emulating the PS5 controller
     if (config::input.gamepad == "ds5"sv || config::input.gamepad == "auto"sv) {
       caps |= platform_caps::controller_touch;

@@ -386,9 +386,10 @@ namespace kwin {
         out_params = output_->second;
       }
 
-      // Request a stream for the chosen output with embedded cursor
+      // Request a stream for the chosen output with the pointer as metadata, so it can
+      // be left out for a client that draws its own (pipewire.cpp blends it in otherwise)
       if (kde_screencast_v1_) {
-        kde_screencast_stream_v1_ = zkde_screencast_unstable_v1_stream_output(kde_screencast_v1_, output, ZKDE_SCREENCAST_UNSTABLE_V1_POINTER_EMBEDDED);
+        kde_screencast_stream_v1_ = zkde_screencast_unstable_v1_stream_output(kde_screencast_v1_, output, ZKDE_SCREENCAST_UNSTABLE_V1_POINTER_METADATA);
         zkde_screencast_stream_unstable_v1_add_listener(kde_screencast_stream_v1_, &stream_listener, this);
       } else {
         // No screencast protocol found. Output an error based on newly initialized permission file.
