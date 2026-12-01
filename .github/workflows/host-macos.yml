@@ -1,0 +1,139 @@
+name: Umbra Host (macOS)
+
+on:
+  push:
+    branches: [macos-host]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: host-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: macOS arm64
+    runs-on: macos-26
+    env:
+      # Homebrew's libraries on the runner are built for macOS 26, so the app needs it anyway.
+      MACOSX_DEPLOYMENT_TARGET: '26.0'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Fetch the host's submodules
+        run: |
+          # .gitmodules marks the host's submodules update = none; --checkout overrides that.
+          git submodule update --init --recursive --checkout --depth 1 -- \
+            host/third-party/build-deps \
+            host/third-party/libdisplaydevice \
+            host/third-party/libvirtualdisplay \
+            host/third-party/moonlight-common-c \
+            host/third-party/nanors \
+            host/third-party/nv-codec-headers \
+            host/third-party/Simple-Web-Server \
+            host/third-party/TPCircularBuffer \
+            host/third-party/tray \
+            host/third-party/googletest
+
+      - name: Install dependencies
+        run: |
+          brew install --force ninja pkgconf icu4c@78 miniupnpc openssl@3 opus node
+          # Boost 1.89's Boost.Locale fails to configure under CMake 4.x (source_group TREE).
+          python3 -m venv "$RUNNER_TEMP/cmake" && "$RUNNER_TEMP/cmake/bin/pip" install -q 'cmake==3.31.*'
+          echo "$RUNNER_TEMP/cmake/bin" >> "$GITHUB_PATH"
+
+      - name: Version
+        id: version
+        run: |
+          echo "version=$(tr -d '[:space:]' < app/version.txt)" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Configure
+        working-directory: host
+        env:
+          BRANCH: ${{ github.ref_name }}
+          BUILD_VERSION: ${{ steps.version.outputs.version }}
+          COMMIT: ${{ steps.version.outputs.commit }}
+        run: |
+          cmake -B build -S . -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DBUILD_DOCS=OFF \
+            -DBUILD_TESTS=OFF \
+            -DSUNSHINE_ENABLE_TRAY=OFF \
+            -DICU_ROOT="$(brew --prefix icu4c@78)" \
+            -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
+            -DOpus_ROOT_DIR="$(brew --prefix opus)" \
+            -DSUNSHINE_PUBLISHER_NAME="Totaie"
+
+      - name: Build
+        working-directory: host
+        run: cmake --build build -j "$(sysctl -n hw.ncpu)" -- -k 0 2>&1 | tee build.log; exit "${PIPESTATUS[0]}"
+
+      - name: Bundle
+        working-directory: host
+        env:
+          SHOULD_SIGN: 'false'
+        run: |
+          cmake --install build --prefix "$PWD/stage"
+          app="$PWD/stage/UmbraHost.app"
+          # One real executable at a fixed path, not UmbraHost -> UmbraHost-<version>: the
+          # firewall rule, the supervisor's process matching and codesign all want that.
+          macos="$app/Contents/MacOS"
+          if [[ -L "$macos/UmbraHost" ]]; then
+            target="$(readlink "$macos/UmbraHost")"
+            rm "$macos/UmbraHost"
+            mv "$macos/$target" "$macos/UmbraHost"
+          fi
+          # The install leaves a second, versioned copy beside it; nothing runs that one.
+          find "$macos" -name 'UmbraHost-*' -delete
+          ls -la "$macos"
+          test -x "$macos/UmbraHost" && test ! -L "$macos/UmbraHost"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist"
+
+      - name: Smoke test
+        working-directory: host
+        run: |
+          # A copy signed ad hoc, as Apple silicon runs nothing unsigned; install.sh signs for real.
+          cp -R stage/UmbraHost.app "$RUNNER_TEMP/smoke.app"
+          codesign --force --deep --sign - "$RUNNER_TEMP/smoke.app"
+          exe="$RUNNER_TEMP/smoke.app/Contents/MacOS/UmbraHost"
+          # From an unrelated directory, as launchd starts it: assets must still be found.
+          (cd / && "$exe" --version) 2>&1 | tee "$RUNNER_TEMP/version.log"
+          if grep -q 'Failed to apply config' "$RUNNER_TEMP/version.log"; then
+            echo "the host couldn't load its config or assets" >&2; exit 1
+          fi
+          # The supervisor must refuse to run as anyone but root.
+          if "$exe" --macos-session-supervisor; then echo "supervisor ran as non-root" >&2; exit 1; fi
+          otool -L "$exe" | grep -v -E '^\s*(/System|/usr/lib|@executable_path|@rpath)' | tail -n +2 \
+            | { if grep .; then echo "links outside the bundle" >&2; exit 1; fi; }
+
+      - name: Package
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          commit="${{ steps.version.outputs.commit }}"
+          out="$RUNNER_TEMP/UmbraHost-macOS"
+          mkdir -p "$out"
+          ditto host/stage/UmbraHost.app "$out/UmbraHost.app"
+          cp packaging/macos-host/install.sh packaging/macos-host/uninstall.sh \
+             packaging/macos-host/dev.totaie.umbra.host.plist packaging/macos-host/README.md "$out/"
+          echo "$version ($commit)" > "$out/VERSION"
+          mkdir -p dist
+          ditto -c -k --keepParent "$out" "dist/UmbraHost-$version-$commit-macOS-arm64.zip"
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: UmbraHost-macOS-arm64
+          path: dist/*.zip
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-macos-build-log
+          path: host/build.log
+          if-no-files-found: ignore

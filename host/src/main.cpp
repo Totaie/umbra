@@ -53,6 +53,12 @@
   #include "platform/windows/virtual_display.h"
 #endif
 
+#ifdef __APPLE__
+  #include <mach-o/dyld.h>
+
+  #include "src/platform/macos/session_supervisor.h"
+#endif
+
 #define PROBE_DISPLAY_UUID "38F72B96-B00C-4F21-8B6C-E1BFF1602B0E"
 
 extern "C" {
@@ -239,6 +245,28 @@ WINAPI BOOL ConsoleCtrlHandler(DWORD type) {
 
 int main(int argc, char *argv[]) {
   lifetime::argv = argv;
+
+#ifdef __APPLE__
+  // The bundle's assets (web UI, default apps.json) are found relative to Contents/MacOS, and
+  // launchd starts everything in /.
+  {
+    std::uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::string exe(size, '\0');
+    if (_NSGetExecutablePath(exe.data(), &size) == 0) {
+      std::error_code ec;
+      auto dir = std::filesystem::weakly_canonical(std::filesystem::path {exe.c_str()}, ec).parent_path();
+      if (!dir.empty()) {
+        std::filesystem::current_path(dir, ec);
+      }
+    }
+  }
+
+  // The LaunchDaemon: keeps a host running in whichever session is on the screen.
+  if (argc > 1 && std::string_view {argv[1]} == platf::macos::supervisor_flag) {
+    return platf::macos::run_session_supervisor(argc, argv);
+  }
+#endif
 
 #ifdef _WIN32
   // Avoid searching the PATH in case a user has configured their system insecurely

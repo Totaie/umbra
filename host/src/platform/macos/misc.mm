@@ -11,11 +11,13 @@
 // standard includes
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <mutex>
 
 // platform includes
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <Foundation/Foundation.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <mach-o/dyld.h>
 #include <net/if_dl.h>
 #include <pwd.h>
@@ -59,7 +61,37 @@ namespace platf {
     return screen_capture_allowed;
   }
 
+  namespace {
+    /// Says which login session this host is in and what it can reach there, for the log: when
+    /// capture or input fails under the LaunchDaemon, this is the first thing to look at.
+    void log_session() {
+      const char *supervised = getenv("UMBRA_HOST_SESSION");
+      BOOST_LOG(info) << "macOS session: "sv << (supervised ? supervised : "not supervised")
+                      << ", running as uid "sv << geteuid();
+
+      CFDictionaryRef session = CGSessionCopyCurrentDictionary();
+      if (session == nullptr) {
+        BOOST_LOG(error) << "This process has no window server session: it can't capture the screen or send input. "
+                            "Under the LaunchDaemon, see /Library/Logs/Umbra Host/supervisor.log"sv;
+        return;
+      }
+      auto flag = [&](CFStringRef key) {
+        auto value = (CFBooleanRef) CFDictionaryGetValue(session, key);
+        return value != nullptr && CFBooleanGetValue(value);
+      };
+      char user[256] = "?";
+      if (auto name = (CFStringRef) CFDictionaryGetValue(session, kCGSessionUserNameKey)) {
+        CFStringGetCString(name, user, sizeof user, kCFStringEncodingUTF8);
+      }
+      BOOST_LOG(info) << "Window server session: user "sv << user
+                      << ", on console: "sv << (flag(kCGSessionOnConsoleKey) ? "yes"sv : "no"sv)
+                      << ", login done: "sv << (flag(kCGSessionLoginDoneKey) ? "yes"sv : "no"sv);
+      CFRelease(session);
+    }
+  }  // namespace
+
   std::unique_ptr<deinit_t> init() {
+    log_session();
     // This will generate a warning about CGPreflightScreenCaptureAccess and
     // CGRequestScreenCaptureAccess being unavailable before macOS 10.15, but
     // we have a guard to prevent it from being called on those earlier systems.
@@ -84,12 +116,25 @@ namespace platf {
       return nullptr;
     }
 #pragma clang diagnostic pop
+    // Input needs Accessibility (event posting). Without it the picture streams but clicks and
+    // keys do nothing, so say so plainly and ask, rather than fail.
+    if (!CGPreflightPostEventAccess()) {
+      BOOST_LOG(error) << "No permission to send input: allow Umbra Host in System Settings > Privacy & Security > Accessibility"sv;
+      CGRequestPostEventAccess();
+    }
+
     // Record that we determined that we have the screen capture permission.
     screen_capture_allowed = true;
     return std::make_unique<deinit_t>();
   }
 
   fs::path appdata() {
+    // Run as root by the session supervisor (the LaunchDaemon), the host keeps one configuration
+    // and one set of pairings for every session it is moved into, readable by root alone.
+    if (geteuid() == 0) {
+      return fs::path {"/Library/Application Support/Umbra Host"};
+    }
+
     const char *homedir;
     if ((homedir = getenv("HOME")) == nullptr) {
       homedir = getpwuid(geteuid())->pw_dir;
@@ -227,7 +272,7 @@ namespace platf {
     try {
       if (group) {
         if (!working_dir.empty()) {
-          auto start = v2::start_dir(v2::filesystem::path(working_dir.string()));
+          auto start = v2::process_start_dir(v2::filesystem::path(working_dir.string()));
           auto proc = v2::process(exec, exe_path, args, start, stdio, env_init, bp::detail::posix_group_initer {group});
           return bp::child(std::move(proc));
         }
@@ -236,7 +281,7 @@ namespace platf {
       }
 
       if (!working_dir.empty()) {
-        auto start = v2::start_dir(v2::filesystem::path(working_dir.string()));
+        auto start = v2::process_start_dir(v2::filesystem::path(working_dir.string()));
         auto proc = v2::process(exec, exe_path, args, start, stdio, env_init);
         return bp::child(std::move(proc));
       }
@@ -303,12 +348,46 @@ namespace platf {
     // Unimplemented
   }
 
+  namespace {
+    std::mutex display_power_mutex;
+    IOPMAssertionID display_awake_assertion = kIOPMNullAssertionID;
+  }  // namespace
+
+  void wake_display() {
+    // Local user activity turns a sleeping display on, as touching the mouse would; remote
+    // activity would leave it dark, and a dark display gives capture nothing.
+    IOPMAssertionID activity = kIOPMNullAssertionID;
+    if (IOPMAssertionDeclareUserActivity(CFSTR("Umbra Host stream"), kIOPMUserActiveLocal, &activity) == kIOReturnSuccess) {
+      IOPMAssertionRelease(activity);
+    } else {
+      BOOST_LOG(warning) << "Couldn't wake the display"sv;
+    }
+  }
+
   void streaming_will_start() {
-    // Nothing to do
+    wake_display();
+
+    std::lock_guard lock {display_power_mutex};
+    if (display_awake_assertion == kIOPMNullAssertionID) {
+      auto rc = IOPMAssertionCreateWithName(
+        kIOPMAssertPreventUserIdleDisplaySleep,
+        kIOPMAssertionLevelOn,
+        CFSTR("Umbra Host is streaming this screen"),
+        &display_awake_assertion
+      );
+      if (rc != kIOReturnSuccess) {
+        BOOST_LOG(warning) << "Couldn't keep the display awake while streaming: 0x"sv << std::hex << rc;
+        display_awake_assertion = kIOPMNullAssertionID;
+      }
+    }
   }
 
   void streaming_will_stop() {
-    // Nothing to do
+    std::lock_guard lock {display_power_mutex};
+    if (display_awake_assertion != kIOPMNullAssertionID) {
+      IOPMAssertionRelease(display_awake_assertion);
+      display_awake_assertion = kIOPMNullAssertionID;
+    }
   }
 
   void restart_on_exit() {
