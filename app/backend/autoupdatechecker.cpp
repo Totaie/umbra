@@ -91,7 +91,12 @@ bool AutoUpdateChecker::supportsInAppUpdate() const
                 !m_UpdateAssetDigest.isEmpty();
     }
 
-#if defined(Q_OS_WIN32)
+#if defined(Q_OS_DARWIN)
+    // The DMG the macOS workflow attaches to every release; installMacApp() swaps the
+    // bundle for the one inside it.
+    return m_UpdateDownloadUrl.endsWith(QStringLiteral(".dmg"), Qt::CaseInsensitive) &&
+            !m_UpdateAssetDigest.isEmpty();
+#elif defined(Q_OS_WIN32)
     // An installed copy updates by running the installer, which already closes the
     // running Umbra and elevates itself. Nothing for us to do but fetch it and hand
     // over - but only if the release actually published a package we can verify.
@@ -115,6 +120,10 @@ void AutoUpdateChecker::installUpdate(QString url, bool includeHost)
 #if defined(Q_OS_WIN32)
     m_SetupIsHostPackage = false;
     m_SetupIncludesHost = includeHost;
+    downloadAndRunSetup(url, expectedDigest);
+#elif defined(Q_OS_DARWIN)
+    Q_UNUSED(includeHost);
+    m_SetupIsHostPackage = false;
     downloadAndRunSetup(url, expectedDigest);
 #else
     Q_UNUSED(includeHost);
@@ -163,6 +172,8 @@ void AutoUpdateChecker::downloadAndRunSetup(const QString& url, const QString& e
     const QUrl downloadUrl(url);
 #if defined(Q_OS_WIN32)
     const QString packageSuffix = QStringLiteral(".exe");
+#elif defined(Q_OS_DARWIN)
+    const QString packageSuffix = QStringLiteral(".dmg");
 #else
     const QString packageSuffix = QStringLiteral(".pkg.tar.zst");
 #endif
@@ -303,6 +314,56 @@ void AutoUpdateChecker::finishSetupDownload()
     runVerifiedPackage();
 }
 
+#if defined(Q_OS_DARWIN)
+void AutoUpdateChecker::installMacApp()
+{
+    // This Umbra.app: .../Umbra.app/Contents/MacOS/Umbra.
+    const QString bundle = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../.."));
+    const QFileInfo bundleInfo(bundle);
+    const QFileInfo parentInfo(bundleInfo.absolutePath());
+
+    // Not ours to replace (installed by another account, or run from the DMG itself):
+    // hand the user the image to drag across instead.
+    if (!bundle.endsWith(QStringLiteral(".app")) || !bundleInfo.isWritable() || !parentInfo.isWritable() ||
+            bundle.startsWith(QStringLiteral("/Volumes/"))) {
+        QProcess::startDetached(QStringLiteral("/usr/bin/open"), {m_SetupPath});
+        emit onPortableUpdateStatusChanged(tr("Drag Umbra into Applications to finish updating, then reopen it."));
+        return;
+    }
+
+    // Once this process is gone: mount the image, put its app where this one is (via a
+    // copy beside it, so a failure leaves the old app in place), and open it again.
+    // Paths go in as arguments, never into the script text.
+    static const char* script = R"SH(
+dmg="$1"; app="$2"; pid="$3"
+while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
+mnt="$(mktemp -d)"
+hdiutil attach -nobrowse -noautoopen -readonly -mountpoint "$mnt" "$dmg" >/dev/null || { open "$dmg"; exit 1; }
+src="$(find "$mnt" -maxdepth 1 -name '*.app' | head -1)"
+staging="$(dirname "$app")/.umbra-update-$$.app"
+if [ -n "$src" ] && ditto "$src" "$staging"; then
+  rm -rf "$app" && mv "$staging" "$app"
+fi
+rm -rf "$staging"
+hdiutil detach "$mnt" -quiet
+xattr -dr com.apple.quarantine "$app" 2>/dev/null
+rm -f "$dmg"
+open "$app"
+)SH";
+
+    if (!QProcess::startDetached(QStringLiteral("/bin/bash"),
+                                 {QStringLiteral("-c"), QString::fromUtf8(script), QStringLiteral("umbra-update"),
+                                  m_SetupPath, bundle, QString::number(QCoreApplication::applicationPid())})) {
+        QProcess::startDetached(QStringLiteral("/usr/bin/open"), {m_SetupPath});
+        emit onPortableUpdateFailed(tr("Umbra couldn't install the update by itself; the new version is open for you to drag into Applications."));
+        return;
+    }
+
+    emit onPortableUpdateStatusChanged(tr("Installing the update. Umbra will reopen by itself in a moment."));
+    QTimer::singleShot(1500, qApp, &QCoreApplication::quit);
+}
+#endif
+
 void AutoUpdateChecker::runVerifiedPackage()
 {
 #if defined(Q_OS_WIN32)
@@ -346,6 +407,8 @@ void AutoUpdateChecker::runVerifiedPackage()
     emit onPortableUpdateStatusChanged(tr("Installing the update. Umbra will restart by itself in a moment."));
     // Long enough to read the message; the installer is waiting for this process.
     QTimer::singleShot(1500, qApp, &QCoreApplication::quit);
+#elif defined(Q_OS_DARWIN)
+    installMacApp();
 #elif defined(Q_OS_LINUX)
     // pacman installs it, as root, after one password prompt from the desktop's own
     // polkit agent. Nothing else needs privileges, and nothing asks twice.

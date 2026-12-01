@@ -106,6 +106,9 @@ private:
 
     // Hands the verified package to the platform's installer.
     void runVerifiedPackage();
+#if defined(Q_OS_DARWIN)
+    void installMacApp();
+#endif
     // Arch: installed by pacman as the package "umbra", so pacman can update it.
     static bool isPacmanPackageInstall();
     // Whether this build and installation has a release feed to check at all.
