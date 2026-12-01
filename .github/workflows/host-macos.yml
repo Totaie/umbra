@@ -37,7 +37,10 @@ jobs:
 
       - name: Install dependencies
         run: |
-          brew install --force cmake ninja pkgconf icu4c@78 miniupnpc openssl@3 opus node
+          brew install --force ninja pkgconf icu4c@78 miniupnpc openssl@3 opus node
+          # Boost 1.89's Boost.Locale fails to configure under CMake 4.x (source_group TREE).
+          python3 -m venv "$RUNNER_TEMP/cmake" && "$RUNNER_TEMP/cmake/bin/pip" install -q 'cmake==3.31.*'
+          echo "$RUNNER_TEMP/cmake/bin" >> "$GITHUB_PATH"
 
       - name: Version
         id: version
