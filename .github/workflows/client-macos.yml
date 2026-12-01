@@ -1,0 +1,97 @@
+name: Umbra (macOS)
+
+# Umbra for Apple silicon Macs, as Umbra-<version>-arm64.dmg. Every push to the
+# release branch builds it and keeps it as an artifact; a published release gets it
+# attached, which is where Umbra on a Mac looks for its updates.
+#
+# Separate from build.yml on purpose: that one checks out every submodule
+# recursively, which fails on this tree (scripts/fetch-submodules.sh says why), and
+# its release step waits on Windows and Steam Link as well.
+
+on:
+  push:
+    branches: [clipboard-shortcuts]
+    paths-ignore:
+      - 'host/**'
+      - 'packaging/arch/**'
+      - 'packaging/linux-host/**'
+      - 'packaging/macos-host/**'
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: client-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: macOS arm64
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch submodules
+        run: bash scripts/fetch-submodules.sh
+
+      - name: Version
+        id: version
+        run: |
+          version=$(tr -d '[:space:]' < app/version.txt)
+          if [ "${{ github.event_name }}" = release ] && [ "v$version" != "${{ github.event.release.tag_name }}" ]; then
+            echo "app/version.txt says $version but the release is ${{ github.event.release.tag_name }}" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "CI_VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Install create-dmg
+        run: npm install --global create-dmg
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.11.1'
+          modules: 'qtmultimedia qtimageformats'
+          cache: true
+          aqtsource: 'git+https://github.com/miurahr/aqtinstall.git@073e34d7c2ab4ae6961ed7cca690b3abd5ba5a7e'
+
+      - name: Build the DMG
+        env:
+          MOONLIGHT_ARCH: arm64
+        run: scripts/generate-dmg.sh Release
+
+      - name: Check the app
+        run: |
+          dmg=$(ls build/installer-Release/Umbra-*-arm64.dmg)
+          echo "$dmg"
+          mnt=$(mktemp -d)
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg"
+          app="$mnt/Umbra.app"
+          test -x "$app/Contents/MacOS/Umbra"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"
+          # Nothing linked from outside the bundle (Homebrew, the Qt the runner installed).
+          otool -L "$app/Contents/MacOS/Umbra" | tail -n +2 \
+            | grep -v -E '^\s*(/System|/usr/lib|@executable_path|@rpath|@loader_path)' \
+            | { if grep .; then echo "links outside the bundle" >&2; exit 1; fi; }
+          hdiutil detach "$mnt"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Umbra-macOS-arm64
+          path: build/installer-Release/Umbra-*-arm64.dmg
+          if-no-files-found: error
+
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "${{ github.event.release.tag_name }}" build/installer-Release/Umbra-*-arm64.dmg --clobber

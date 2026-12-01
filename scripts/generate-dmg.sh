@@ -11,6 +11,9 @@ if [ "$BUILD_CONFIG" != "Debug" ] && [ "$BUILD_CONFIG" != "Release" ]; then
   fail "Invalid build configuration - expected 'Debug' or 'Release'"
 fi
 
+# The bundle app/app.pro builds on macOS (TARGET = Umbra there).
+APP_NAME=Umbra
+
 BUILD_ROOT=$PWD/build
 SOURCE_ROOT=$PWD
 BUILD_FOLDER=$BUILD_ROOT/build-$BUILD_CONFIG
@@ -59,18 +62,18 @@ export LDFLAGS=-flto=thin
 
 echo "Configuring the project for architecture: $MOONLIGHT_ARCH"
 pushd $BUILD_FOLDER
-qmake $SOURCE_ROOT/moonlight-qt.pro QMAKE_APPLE_DEVICE_ARCHS="$MOONLIGHT_ARCH" || fail "Qmake failed!"
+qmake $SOURCE_ROOT/umbra.pro QMAKE_APPLE_DEVICE_ARCHS="$MOONLIGHT_ARCH" || fail "Qmake failed!"
 popd
 
-echo Compiling Moonlight in $BUILD_CONFIG configuration
+echo Compiling Umbra in $BUILD_CONFIG configuration
 pushd $BUILD_FOLDER
 make -j$(sysctl -n hw.logicalcpu) $(echo "$BUILD_CONFIG" | tr '[:upper:]' '[:lower:]') || fail "Make failed!"
 popd
 
 echo Saving dSYM file
 pushd $BUILD_FOLDER
-dsymutil app/Moonlight.app/Contents/MacOS/Moonlight -o Moonlight-$VERSION.dsym || fail "dSYM creation failed!"
-cp -R Moonlight-$VERSION.dsym $INSTALLER_FOLDER || fail "dSYM copy failed!"
+dsymutil app/$APP_NAME.app/Contents/MacOS/$APP_NAME -o $APP_NAME-$VERSION.dsym || fail "dSYM creation failed!"
+cp -R $APP_NAME-$VERSION.dsym $INSTALLER_FOLDER || fail "dSYM copy failed!"
 popd
 
 echo Creating app bundle
@@ -97,7 +100,7 @@ fi
 if [ ! -f "$HELPER_BINARY" ]; then
   HELPER_BINARY=$BUILD_FOLDER/clipboard-helper/$(echo "$BUILD_CONFIG" | tr '[:upper:]' '[:lower:]')/moonlight-clipboard-helper
 fi
-cp "$HELPER_BINARY" $BUILD_FOLDER/app/Moonlight.app/Contents/MacOS/ || fail "Clipboard helper copy failed!"
+cp "$HELPER_BINARY" $BUILD_FOLDER/app/$APP_NAME.app/Contents/MacOS/ || fail "Clipboard helper copy failed!"
 
 # macdeployqt only rewrites Qt references in the main executable and the
 # plugins it deploys, so the clipboard helper has to be named explicitly with
@@ -105,46 +108,50 @@ cp "$HELPER_BINARY" $BUILD_FOLDER/app/Moonlight.app/Contents/MacOS/ || fail "Cli
 # either don't exist on the user's machine or pull a second copy of Qt into the
 # process alongside the bundled one. Either way the helper aborts at startup
 # and clipboard sync silently disables itself.
-macdeployqt $BUILD_FOLDER/app/Moonlight.app $EXTRA_ARGS -executable=$BUILD_FOLDER/app/Moonlight.app/Contents/MacOS/moonlight-clipboard-helper -qmldir=$SOURCE_ROOT/app/gui -appstore-compliant || fail "macdeployqt failed!"
+macdeployqt $BUILD_FOLDER/app/$APP_NAME.app $EXTRA_ARGS -executable=$BUILD_FOLDER/app/$APP_NAME.app/Contents/MacOS/moonlight-clipboard-helper -qmldir=$SOURCE_ROOT/app/gui -appstore-compliant || fail "macdeployqt failed!"
 
 echo Building File Provider extension into app bundle
-bash "$SOURCE_ROOT/scripts/build-macos-fileprovider-extension.sh" "$SOURCE_ROOT" "$BUILD_FOLDER" "$BUILD_FOLDER/app/Moonlight.app" "$MOONLIGHT_ARCH" || fail "File Provider extension build failed"
+bash "$SOURCE_ROOT/scripts/build-macos-fileprovider-extension.sh" "$SOURCE_ROOT" "$BUILD_FOLDER" "$BUILD_FOLDER/app/$APP_NAME.app" "$MOONLIGHT_ARCH" || fail "File Provider extension build failed"
 
 echo Removing dSYM files from app bundle
-find $BUILD_FOLDER/app/Moonlight.app/ -name '*.dSYM' | xargs rm -rf
+find $BUILD_FOLDER/app/$APP_NAME.app/ -name '*.dSYM' | xargs rm -rf
 
 if [ "$SIGNING_IDENTITY" != "" ]; then
   echo Signing app bundle
-  codesign --force --deep --options runtime --timestamp --sign "$SIGNING_IDENTITY" $BUILD_FOLDER/app/Moonlight.app || fail "Signing failed!"
+  codesign --force --deep --options runtime --timestamp --sign "$SIGNING_IDENTITY" $BUILD_FOLDER/app/$APP_NAME.app || fail "Signing failed!"
 fi
 
 echo Creating DMG
 if [ "$SIGNING_IDENTITY" != "" ]; then
-  create-dmg $BUILD_FOLDER/app/Moonlight.app $INSTALLER_FOLDER --identity="$SIGNING_IDENTITY" --no-version-in-filename || fail "create-dmg failed!"
+  create-dmg $BUILD_FOLDER/app/$APP_NAME.app $INSTALLER_FOLDER --identity="$SIGNING_IDENTITY" --no-version-in-filename || fail "create-dmg failed!"
 else
-  create-dmg $BUILD_FOLDER/app/Moonlight.app $INSTALLER_FOLDER --no-version-in-filename
+  create-dmg $BUILD_FOLDER/app/$APP_NAME.app $INSTALLER_FOLDER --no-version-in-filename
   CREATE_DMG_STATUS=$?
   case $CREATE_DMG_STATUS in
     0) ;;
     2) ;;
     *)
       echo "create-dmg failed with status $CREATE_DMG_STATUS; falling back to hdiutil"
-      rm -f $INSTALLER_FOLDER/Moonlight.dmg
-      hdiutil create -volname Moonlight -srcfolder $BUILD_FOLDER/app/Moonlight.app -ov -format UDZO $INSTALLER_FOLDER/Moonlight.dmg || fail "fallback hdiutil DMG creation failed!"
+      rm -f $INSTALLER_FOLDER/$APP_NAME.dmg
+      hdiutil create -volname $APP_NAME -srcfolder $BUILD_FOLDER/app/$APP_NAME.app -ov -format UDZO $INSTALLER_FOLDER/$APP_NAME.dmg || fail "fallback hdiutil DMG creation failed!"
       ;;
   esac
 fi
 
 if [ "$NOTARY_KEYCHAIN_PROFILE" != "" ]; then
   echo Uploading to App Notary service
-  xcrun notarytool submit --keychain-profile "$NOTARY_KEYCHAIN_PROFILE" --wait $INSTALLER_FOLDER/Moonlight.dmg || fail "Notary submission failed"
+  xcrun notarytool submit --keychain-profile "$NOTARY_KEYCHAIN_PROFILE" --wait $INSTALLER_FOLDER/$APP_NAME.dmg || fail "Notary submission failed"
 
   echo Stapling notary ticket to DMG
-  xcrun stapler staple -v $INSTALLER_FOLDER/Moonlight.dmg || fail "Notary ticket stapling failed!"
+  xcrun stapler staple -v $INSTALLER_FOLDER/$APP_NAME.dmg || fail "Notary ticket stapling failed!"
 fi
 
 # 名字里带上架构。这里只出一个架构的包（见上面 MOONLIGHT_ARCH 的注释），叫
 # Moonlight-<版本>.dmg 的话下载的人无法从名字判断能不能装 —— Intel Mac 上装了
 # 才发现打不开。app 侧的更新器也靠这个后缀挑对应架构的资产。
-mv "$INSTALLER_FOLDER/Moonlight.dmg" "$INSTALLER_FOLDER/Moonlight-$VERSION-$MOONLIGHT_ARCH.dmg"
+# create-dmg names the image after the app's display name and version unless told
+# otherwise; --no-version-in-filename leaves "<name>.dmg". Take whichever it made.
+made=$(ls "$INSTALLER_FOLDER"/*.dmg | head -1)
+[ -n "$made" ] || fail "No DMG was produced!"
+mv "$made" "$INSTALLER_FOLDER/$APP_NAME-$VERSION-$MOONLIGHT_ARCH.dmg"
 echo Build successful
