@@ -2336,6 +2336,10 @@ namespace video {
         {"units"s, 0},
         {"usage"s, "stream"s},
         {"content"s, "rendered"s},
+        // One frame in flight, not two: a frame leaves the encoder as soon as it is
+        // encoded, and a requested IDR is the very next packet instead of the one
+        // after (the client asks for one after a loss and waits for it).
+        {"async_depth"s, 1},
       },
       {},  // SDR-specific options
       {},  // HDR-specific options
@@ -2353,6 +2357,10 @@ namespace video {
         {"units"s, 0},
         {"usage"s, "stream"s},
         {"content"s, "rendered"s},
+        // One frame in flight, not two: a frame leaves the encoder as soon as it is
+        // encoded, and a requested IDR is the very next packet instead of the one
+        // after (the client asks for one after a loss and waits for it).
+        {"async_depth"s, 1},
       },
       {},  // SDR-specific options
       {},  // HDR-specific options
@@ -2370,6 +2378,10 @@ namespace video {
         {"units"s, 0},
         {"usage"s, "stream"s},
         {"content"s, "rendered"s},
+        // One frame in flight, not two: a frame leaves the encoder as soon as it is
+        // encoded, and a requested IDR is the very next packet instead of the one
+        // after (the client asks for one after a loss and waits for it).
+        {"async_depth"s, 1},
       },
       {},  // SDR-specific options
       {},  // HDR-specific options
