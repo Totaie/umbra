@@ -4,8 +4,6 @@
  */
 // standard includes
 #include <fstream>
-#include <unordered_map>
-#include <unordered_set>
 
 // lib includes
 #include <gio/gio.h>
@@ -104,16 +102,6 @@ namespace pipewire {
     struct spa_hook stream_listener;
     struct spa_video_info format;
     struct pw_buffer *current_buffer;
-    // Buffers an image handed to the encoder still points at, and how many images do.
-    // A buffer goes back to the compositor only once no image uses it: handing it back
-    // as soon as a newer frame arrived let the compositor draw into it again while the
-    // encoder could still be about to read it. `retired` are pinned buffers already
-    // replaced by a newer frame.
-    std::unordered_map<struct pw_buffer *, int> pinned;
-    std::unordered_set<struct pw_buffer *> retired;
-    // Bumped whenever PipeWire takes the buffers back (renegotiation, teardown), so a
-    // pin from before can't hand back a buffer that no longer exists.
-    std::uint64_t generation = 1;
     uint64_t drm_format;
     std::shared_ptr<shared_state_t> shared;
     std::mutex frame_mutex;
@@ -249,7 +237,6 @@ namespace pipewire {
           std::scoped_lock lock(stream_data.frame_mutex);
           stream_data.frame_ready = false;
           stream_data.current_buffer = nullptr;
-          forget_buffers(&stream_data);
         }
 
         if (stream_data.stream) {
@@ -386,40 +373,12 @@ namespace pipewire {
         fill_img_metadata(img_descriptor, buf);
         if (buf->datas[0].type == SPA_DATA_DmaBuf) {
           fill_img_dmabuf(img_descriptor, buf, stream_data);
-          img_descriptor->pw_buffer = stream_data.current_buffer;
-          img_descriptor->pw_generation = stream_data.generation;
-          ++stream_data.pinned[stream_data.current_buffer];
         } else {
           img->data = stream_data.front_buffer->data();
           img->row_pitch = stream_data.local_stride;
         }
       }
 
-      pw_thread_loop_unlock(loop);
-    }
-
-    /**
-     * @brief The image is free again: let go of the buffer it was filled from.
-     */
-    void release(egl::img_descriptor_t *img) {
-      if (!img->pw_buffer) {
-        return;
-      }
-      auto *b = static_cast<struct pw_buffer *>(img->pw_buffer);
-      img->pw_buffer = nullptr;
-
-      pw_thread_loop_lock(loop);
-      {
-        std::scoped_lock lock(stream_data.frame_mutex);
-        if (img->pw_generation == stream_data.generation && stream_data.stream) {
-          if (auto it = stream_data.pinned.find(b); it != stream_data.pinned.end() && --it->second <= 0) {
-            stream_data.pinned.erase(it);
-            if (stream_data.retired.erase(b) && b != stream_data.current_buffer) {
-              pw_stream_queue_buffer(stream_data.stream, b);
-            }
-          }
-        }
-      }
       pw_thread_loop_unlock(loop);
     }
 
@@ -536,7 +495,6 @@ namespace pipewire {
               std::scoped_lock lock(d->frame_mutex);
               d->frame_ready = false;
               d->current_buffer = nullptr;
-              forget_buffers(d);
               d->shared->stream_dead.store(true);
               d->shared->current_state = state;
               d->shared->previous_state = old;
@@ -562,22 +520,6 @@ namespace pipewire {
         default:
           break;
       }
-    }
-
-    /// Back to the compositor, unless an image still points at it. Call with frame_mutex held.
-    static void give_back(stream_data_t *d, struct pw_buffer *b) {
-      if (d->pinned.contains(b)) {
-        d->retired.insert(b);
-      } else {
-        pw_stream_queue_buffer(d->stream, b);
-      }
-    }
-
-    /// PipeWire has the buffers back; drop every record of them. Call with frame_mutex held.
-    static void forget_buffers(stream_data_t *d) {
-      d->pinned.clear();
-      d->retired.clear();
-      ++d->generation;
     }
 
     /**
@@ -728,7 +670,7 @@ namespace pipewire {
       if (b->buffer->datas[0].type == SPA_DATA_DmaBuf) {
         std::scoped_lock lock(d->frame_mutex);
         if (d->current_buffer) {
-          give_back(d, d->current_buffer);
+          pw_stream_queue_buffer(d->stream, d->current_buffer);
         }
         d->current_buffer = b;
         d->frame_ready = true;
@@ -764,7 +706,6 @@ namespace pipewire {
       const auto d = static_cast<struct stream_data_t *>(user_data);
 
       d->current_buffer = nullptr;
-      forget_buffers(d);
 
       if (param == nullptr || id != SPA_PARAM_Format) {
         return;
@@ -832,8 +773,8 @@ namespace pipewire {
       std::array<const struct spa_pod *, 4> params;
       int n_params = 0;
       struct spa_pod_builder pod_builder = SPA_POD_BUILDER_INIT(buffer.data(), buffer.size());
-      // Two buffers stay with us (the frame being encoded and the newest); leave the
-      // compositor enough to keep drawing into.
+      // A few more than the compositor's minimum, so one held for encoding never leaves
+      // it short of somewhere to draw.
       auto buffer_param = static_cast<const struct spa_pod *>(spa_pod_builder_add_object(&pod_builder, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers, SPA_PARAM_BUFFERS_dataType, SPA_POD_Int(buffer_types), SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(6, 4, 16)));
       params[n_params] = buffer_param;
       n_params++;
@@ -1110,8 +1051,6 @@ namespace pipewire {
         }
 
         auto *img_egl = static_cast<egl::img_descriptor_t *>(img_out.get());
-        // The encoder is done with whatever this image showed last.
-        pipewire.release(img_egl);
         img_egl->reset();
         // A recycled image may still point at the pointer it carried last time; that
         // must not pass for a memory frame below.
