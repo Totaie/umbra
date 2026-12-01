@@ -1523,6 +1523,12 @@ namespace rtsp_stream {
       port = net::map_port(stream::VIDEO_STREAM_PORT);
     } else if (type == "control"sv) {
       port = net::map_port(stream::CONTROL_PORT);
+    } else if (type == "mic"sv) {
+      // A client with its microphone on asks for this stream, and a stock Moonlight
+      // client gives up on the whole connection when it is refused ("RTSP handshake
+      // failed"). This host doesn't take microphone audio, so accept the stream on the
+      // port clients expect for it and let whatever is sent there go nowhere.
+      port = net::map_port(stream::VIDEO_STREAM_PORT - 2);
     } else {
       cmd_not_found(server, socket, session, std::move(req));
       return false;
