@@ -89,7 +89,11 @@ jobs:
           cp -R stage/UmbraHost.app "$RUNNER_TEMP/smoke.app"
           codesign --force --deep --sign - "$RUNNER_TEMP/smoke.app"
           exe="$RUNNER_TEMP/smoke.app/Contents/MacOS/UmbraHost"
-          "$exe" --version
+          # From an unrelated directory, as launchd starts it: assets must still be found.
+          (cd / && "$exe" --version) 2>&1 | tee "$RUNNER_TEMP/version.log"
+          if grep -q 'Failed to apply config' "$RUNNER_TEMP/version.log"; then
+            echo "the host couldn't load its config or assets" >&2; exit 1
+          fi
           # The supervisor must refuse to run as anyone but root.
           if "$exe" --macos-session-supervisor; then echo "supervisor ran as non-root" >&2; exit 1; fi
           otool -L "$exe" | grep -v -E '^\s*(/System|/usr/lib|@executable_path|@rpath)' | tail -n +2 \
