@@ -670,6 +670,10 @@ namespace stream {
       std::chrono::steady_clock::time_point start_time {std::chrono::steady_clock::now()};
     } stats;
 
+    // Whether the client is somewhere other than this LAN (the internet, or a Tailscale
+    // address, which can be anywhere): -1 until the video sender first looks.
+    int remote_peer = -1;
+
     // Host-side adaptive bitrate (adaptive_bitrate_tick). Only touched with the control
     // server's session list locked: by the broadcast thread and set_bitrate_for_sessions.
     struct {
@@ -2523,7 +2527,29 @@ namespace stream {
             pacing_bps = session_floor_bps;
           }
         } else {
-          pacing_bps = (size_t) (std::giga::num * 80 / 100);  // 80% of 1 Gbps
+          if (session->remote_peer < 0) {
+            const auto address = session->video.peer.address().to_string();
+            const auto net = net::from_address(address);
+            bool tailscale = false;
+            if (const auto ip = boost::asio::ip::make_address(address); ip.is_v4()) {
+              tailscale = (ip.to_v4().to_uint() & 0xFFC00000u) == 0x64400000u;  // 100.64.0.0/10
+            } else if (ip.is_v6() && ip.to_v6().is_v4_mapped()) {
+              tailscale = (boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, ip.to_v6()).to_uint() & 0xFFC00000u) == 0x64400000u;
+            }
+            session->remote_peer = (net == net::WAN || tailscale) ? 1 : 0;
+            BOOST_LOG(info) << "Video to "sv << address << (session->remote_peer ? " is remote: sending each frame at 3x the stream's bitrate"sv : " is on the LAN: sending at up to 800 Mbps"sv);
+          }
+
+          if (session->remote_peer == 1) {
+            // Over the internet the slowest hop is an uplink of tens of megabits, and a
+            // frame thrown at it at 800 Mbps queues in front of it (lag) or overflows it
+            // (loss, a broken picture). Three times the stream's own rate still gets a
+            // frame out in a few milliseconds, and keeps a keyframe from arriving as one
+            // burst. Re-read per frame, so it follows adaptive bitrate changes.
+            pacing_bps = std::max<size_t>((size_t) session->config.monitor.bitrate * 1000ull * 3, 20'000'000ull);
+          } else {
+            pacing_bps = (size_t) (std::giga::num * 80 / 100);  // 80% of 1 Gbps
+          }
         }
         //                                          bps    ms    packet      byte
         size_t ratecontrol_packets_in_1ms = pacing_bps / 1000 / blocksize / 8;
