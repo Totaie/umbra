@@ -79,7 +79,16 @@ jobs:
         run: |
           cmake --install build --prefix "$PWD/stage"
           app="$PWD/stage/UmbraHost.app"
-          test -x "$app/Contents/MacOS/UmbraHost"
+          # One real executable at a fixed path, not UmbraHost -> UmbraHost-<version>: the
+          # firewall rule, the supervisor's process matching and codesign all want that.
+          macos="$app/Contents/MacOS"
+          if [[ -L "$macos/UmbraHost" ]]; then
+            target="$(readlink "$macos/UmbraHost")"
+            rm "$macos/UmbraHost"
+            mv "$macos/$target" "$macos/UmbraHost"
+          fi
+          ls -la "$macos"
+          test -x "$macos/UmbraHost" && test ! -L "$macos/UmbraHost"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist"
 
       - name: Smoke test
