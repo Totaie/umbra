@@ -5161,7 +5161,11 @@ namespace nvhttp {
     // Server-side adaptive bitrate decisioning is not implemented. Reporting it unsupported makes
     // Foundation-compatible clients (e.g. Moonlight V+) drive their own local ABR controller, which
     // applies decisions through the runtime /bitrate endpoint above.
-    const std::string body = R"({"supported":false,"version":1,"features":["runtime_bitrate"]})";
+    // "host_adaptive": the host fits the bitrate to the connection itself (stream.cpp,
+    // adaptive_bitrate_tick), so a client shouldn't run a controller of its own on top.
+    const std::string body = config::video.adaptive_bitrate ?
+                               R"({"supported":false,"version":1,"features":["runtime_bitrate","host_adaptive"]})" :
+                               R"({"supported":false,"version":1,"features":["runtime_bitrate"]})";
     SimpleWeb::CaseInsensitiveMultimap headers;
     headers.emplace("Content-Type", "application/json");
     response->write(SimpleWeb::StatusCode::success_ok, body, headers);

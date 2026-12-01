@@ -2972,7 +2972,15 @@ void Session::startSunshineAbr()
         NvHTTP http(m_Computer);
 
         int hostMaxBitrate = 0;
-        if (!http.getAbrCapabilities(&hostMaxBitrate)) {
+        QStringList features;
+        if (!http.getAbrCapabilities(&hostMaxBitrate, &features)) {
+            if (features.contains(QStringLiteral("host_adaptive"))) {
+                // Umbra Host fits the bitrate to the connection on its own; a second
+                // controller here would only cut it twice for the same loss.
+                SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                            "Adaptive bitrate: the host adjusts it itself");
+                return;
+            }
             // The host won't decide; decide here instead.
             startLocalAbr();
             return;

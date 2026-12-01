@@ -5,6 +5,7 @@
 
 // standard includes
 #include <algorithm>
+#include <iomanip>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -662,10 +663,29 @@ namespace stream {
       std::atomic<std::uint32_t> idr_requests {0};
       std::atomic<std::uint32_t> invalidate_ref_count {0};
       std::atomic<std::int64_t> client_reported_losses {0};
+      // Video packets the client says never arrived, from its per-frame FEC reports.
+      std::atomic<std::uint64_t> fec_lost_packets {0};
       std::atomic<std::uint16_t> last_encode_latency_us10 {0};  // in 1/10 ms units
       std::atomic<std::int64_t> last_frame_index {0};
       std::chrono::steady_clock::time_point start_time {std::chrono::steady_clock::now()};
     } stats;
+
+    // Host-side adaptive bitrate (adaptive_bitrate_tick). Only touched with the control
+    // server's session list locked: by the broadcast thread and set_bitrate_for_sessions.
+    struct {
+      int ceiling_kbps = 0;  ///< What the client asked for; never exceeded
+      int current_kbps = 0;
+      std::chrono::steady_clock::time_point next_tick {};
+      std::chrono::steady_clock::time_point last_change {};
+      std::uint64_t packets_seen = 0;
+      std::uint64_t lost_seen = 0;
+      std::uint32_t idr_seen = 0;
+      std::uint32_t rfi_seen = 0;
+      std::uint32_t baseline_rtt_ms = 0;  ///< Lowest smoothed RTT lately
+      std::chrono::steady_clock::time_point baseline_reset {};
+      int queued_ticks = 0;  ///< Seconds in a row with the RTT well above the baseline
+      int clean_ticks = 0;  ///< Seconds in a row with nothing wrong
+    } abr;
 
 #ifdef _WIN32
     struct {
@@ -797,6 +817,12 @@ namespace stream {
       session->config.monitor.bitrate = bitrate_kbps;
       session->config.monitor.client_requested_bitrate = bitrate_kbps;
       session->video.bitrate_events->raise(bitrate_kbps);
+      // The client's choice (a preset from its menu, or its own controller) is the new
+      // ceiling for the host's adaptation, and where it starts from.
+      session->abr.ceiling_kbps = bitrate_kbps;
+      session->abr.current_kbps = bitrate_kbps;
+      session->abr.last_change = std::chrono::steady_clock::now();
+      session->abr.clean_ticks = 0;
       ++updated;
     }
     return updated;
@@ -1545,6 +1571,114 @@ namespace stream {
   platf::cursor_shape_t last_cursor;
   std::uint32_t last_cursor_serial = 0;
 
+  /**
+   * @brief Fit a session's bitrate to what its connection actually carries.
+   *
+   * Runs on the broadcast thread with the session list locked, about once a second.
+   * Works from what every Moonlight-based client already sends, so no client change
+   * is needed: the packets it reports missing (per-frame FEC status), the frames it
+   * couldn't use (reference invalidations, keyframe requests after a loss), and the
+   * control stream's round trip time, which climbs when the stream is queuing up
+   * somewhere on the way - the lag of pushing more than the link carries, which
+   * shows up long before anything is lost.
+   *
+   * Down fast when any of those say so; back up slowly, by 15% after 15 clean seconds,
+   * and never above what the client asked for (or set since, from its menu).
+   */
+  void adaptive_bitrate_tick(session_t *session, std::chrono::steady_clock::time_point now) {
+    using namespace std::literals;
+    constexpr int floor_kbps = 2500;
+
+    if (!config::video.adaptive_bitrate || !session->control.peer || !session->video.bitrate_events) {
+      return;
+    }
+
+    auto &abr = session->abr;
+    if (now < abr.next_tick) {
+      return;
+    }
+    const bool first = abr.next_tick == std::chrono::steady_clock::time_point {};
+    abr.next_tick = now + 1s;
+
+    const auto packets = session->stats.packets_sent.load(std::memory_order_relaxed);
+    const auto lost = session->stats.fec_lost_packets.load(std::memory_order_relaxed);
+    const auto idr = session->stats.idr_requests.load(std::memory_order_relaxed);
+    const auto rfi = session->stats.invalidate_ref_count.load(std::memory_order_relaxed);
+    const std::uint32_t rtt = session->control.peer->roundTripTime;
+
+    if (first || abr.ceiling_kbps <= 0) {
+      abr.ceiling_kbps = abr.current_kbps = session->config.monitor.bitrate;
+      abr.packets_seen = packets;
+      abr.lost_seen = lost;
+      abr.idr_seen = idr;
+      abr.rfi_seen = rfi;
+      abr.baseline_rtt_ms = rtt;
+      abr.baseline_reset = now;
+      abr.last_change = now;
+      return;
+    }
+
+    const auto d_packets = packets - abr.packets_seen;
+    const auto d_lost = lost - abr.lost_seen;
+    const auto d_idr = idr - abr.idr_seen;
+    const auto d_rfi = rfi - abr.rfi_seen;
+    abr.packets_seen = packets;
+    abr.lost_seen = lost;
+    abr.idr_seen = idr;
+    abr.rfi_seen = rfi;
+
+    // The best the path has done lately is the baseline. It is let back up slowly while
+    // things are calm, so a route that simply got longer isn't taken for congestion forever.
+    if (rtt > 0 && (abr.baseline_rtt_ms == 0 || rtt < abr.baseline_rtt_ms)) {
+      abr.baseline_rtt_ms = rtt;
+      abr.baseline_reset = now;
+    } else if (abr.queued_ticks == 0 && now - abr.baseline_reset > 30s) {
+      abr.baseline_rtt_ms = (abr.baseline_rtt_ms * 3 + rtt) / 4;
+      abr.baseline_reset = now;
+    }
+
+    const double loss = d_packets > 0 ? (100.0 * d_lost) / (double) (d_packets + d_lost) : 0.0;
+    // Generous on purpose: Wi-Fi at either end swings the RTT by tens of milliseconds
+    // without anything being wrong. Double the baseline, and 50 ms over it, is a queue.
+    const bool queued = abr.baseline_rtt_ms > 0 && rtt > abr.baseline_rtt_ms * 2 && rtt > abr.baseline_rtt_ms + 50;
+    abr.queued_ticks = queued ? abr.queued_ticks + 1 : 0;
+    const bool frames_lost = d_rfi > 0 || (d_idr > 0 && d_lost > 0);
+
+    // A change rebuilds the encoder and takes a moment to show in the numbers.
+    const bool settling = now - abr.last_change < 3s;
+    int target = abr.current_kbps;
+
+    if (loss >= 2.0 || frames_lost || abr.queued_ticks >= 2) {
+      abr.clean_ticks = 0;
+      if (settling) {
+        return;
+      }
+      const double factor = (loss >= 10.0 || abr.queued_ticks >= 4) ? 0.6 : loss >= 5.0 ? 0.7 : 0.8;
+      target = std::max(floor_kbps, (int) (abr.current_kbps * factor));
+    } else if (loss < 0.5 && d_packets > 0) {
+      if (++abr.clean_ticks >= 15 && abr.current_kbps < abr.ceiling_kbps && !settling) {
+        target = std::min(abr.ceiling_kbps, (int) (abr.current_kbps * 1.15) + 500);
+        abr.clean_ticks = 0;
+      }
+    } else {
+      abr.clean_ticks = 0;
+    }
+
+    target = std::min(abr.ceiling_kbps, (target / 500) * 500);
+    if (target <= 0 || std::abs(target - abr.current_kbps) < 500) {
+      return;
+    }
+
+    BOOST_LOG(info) << "Adaptive bitrate: "sv << abr.current_kbps << " -> "sv << target << " kbps ("sv
+                    << std::fixed << std::setprecision(1) << loss << "% lost, "sv << d_rfi + d_idr << " frame(s) lost, RTT "sv
+                    << rtt << " ms against "sv << abr.baseline_rtt_ms << " ms, limit "sv << abr.ceiling_kbps << " kbps)"sv;
+
+    abr.current_kbps = target;
+    abr.last_change = now;
+    session->config.monitor.bitrate = target;
+    session->video.bitrate_events->raise(target);
+  }
+
   void controlBroadcastThread(control_server_t *server) {
     auto cursor_events = mail::man->event<platf::cursor_shape_t>(mail::cursor_shape);
 
@@ -1657,6 +1791,18 @@ namespace stream {
         << "time in milli since last report [" << t.count() << ']' << std::endl
         << "last good frame [" << lastGoodFrame << ']' << std::endl
         << "---end stats---";
+    });
+
+    // SS_FRAME_FEC_PTYPE, the same number as the RGB LED message in the other direction:
+    // every Moonlight client reports each frame that lost packets, recovered or not.
+    // Fields are big-endian; the one that matters is how many packets went missing.
+    server->map(packetTypes[IDX_SET_RGB_LED], [&](session_t *session, const std::string_view &payload) {
+      if (payload.size() < 10) {
+        return;
+      }
+      const auto *bytes = reinterpret_cast<const std::uint8_t *>(payload.data());
+      const std::uint16_t missing = (std::uint16_t) ((bytes[8] << 8) | bytes[9]);
+      saturating_add_relaxed(session->stats.fec_lost_packets, static_cast<std::uint64_t>(missing));
     });
 
     server->map(packetTypes[IDX_REQUEST_IDR_FRAME], [&](session_t *session, const std::string_view &payload) {
@@ -2005,6 +2151,8 @@ namespace stream {
 
               send_hdr_mode(session, std::move(hdr_info));
             }
+
+            adaptive_bitrate_tick(session, now);
 
             if (session->control.peer && session->control.local_cursor.load(std::memory_order_relaxed)) {
               platf::cursor_shape_t cursor;

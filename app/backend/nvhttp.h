@@ -146,7 +146,7 @@ public:
                            NvLogLevel logLevel = NvLogLevel::NVLL_VERBOSE);
 
     bool
-    getAbrCapabilities(int* hostMaxBitrateKbps = nullptr);
+    getAbrCapabilities(int* hostMaxBitrateKbps = nullptr, QStringList* features = nullptr);
 
     // Names of the displays the host will switch the stream between, in the order
     // switchHostDisplay() indexes them. Empty when the host is too old to answer or

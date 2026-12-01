@@ -668,7 +668,7 @@ NvHTTP::restoreHostDisplays(QString* state, int* inactive)
 }
 
 bool
-NvHTTP::getAbrCapabilities(int* hostMaxBitrateKbps)
+NvHTTP::getAbrCapabilities(int* hostMaxBitrateKbps, QStringList* features)
 {
     QJsonObject response = openJsonConnectionToObject(m_BaseUrlHttps,
                                                       "api/abr/capabilities",
@@ -678,6 +678,12 @@ NvHTTP::getAbrCapabilities(int* hostMaxBitrateKbps)
                                                       NvLogLevel::NVLL_ERROR);
     if (hostMaxBitrateKbps != nullptr) {
         *hostMaxBitrateKbps = response.value("hostMaxBitrate").toInt(0);
+    }
+    if (features != nullptr) {
+        features->clear();
+        for (const QJsonValue& value : response.value("features").toArray()) {
+            features->append(value.toString());
+        }
     }
 
     return response.value("supported").toBool(false);
