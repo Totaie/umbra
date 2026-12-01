@@ -1194,6 +1194,11 @@ namespace nvhttp {
              webrtc_stream::has_teardown_in_progress();
     }
 
+    // launch()/resume() use the Windows name; the test is the same here.
+    bool has_stream_session_activity() {
+      return has_stream_session_activity_for_http_probe();
+    }
+
     http_encoder_capabilities_t advertised_encoder_capabilities_for_http() {
       const auto publish = [](video::advertised_encoder_capabilities_t caps, const std::string_view reason) {
         const bool probe_complete = video::has_successful_encoder_probe();

@@ -345,6 +345,7 @@ namespace {
     bool _inited = false;
     nvmlInit_v2_t nvmlInit_v2 = nullptr;
     nvmlShutdown_t nvmlShutdown = nullptr;
+    nvmlShutdown_t _shutdown = nullptr;
     nvmlDeviceGetCount_v2_t nvmlDeviceGetCount_v2 = nullptr;
     nvmlDeviceGetHandleByIndex_v2_t nvmlDeviceGetHandleByIndex_v2 = nullptr;
   };

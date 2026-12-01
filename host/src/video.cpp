@@ -230,6 +230,7 @@ namespace video {
       return dynamic_cast<platf::dxgi::img_d3d_t *>(img.get()) != nullptr;
     }
 #endif
+#endif  // _WIN32: the teardown mutex and AMF gate below are used on every platform
 
     // Serializes destruction of encode sessions (and, on Windows, the async release of shared
     // D3D capture surfaces). When two clients share one capture target, a capture reinit makes
