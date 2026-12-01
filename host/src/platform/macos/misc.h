@@ -12,6 +12,9 @@
 
 namespace platf {
   bool is_screen_capture_allowed();
+
+  /// Turns a sleeping display on, as touching the mouse would.
+  void wake_display();
 }
 
 namespace dyn {

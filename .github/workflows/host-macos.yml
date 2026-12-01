@@ -24,7 +24,8 @@ jobs:
 
       - name: Fetch the host's submodules
         run: |
-          git submodule update --init --recursive --depth 1 -- \
+          # .gitmodules marks the host's submodules update = none; --checkout overrides that.
+          git submodule update --init --recursive --checkout --depth 1 -- \
             host/third-party/build-deps \
             host/third-party/libdisplaydevice \
             host/third-party/libvirtualdisplay \
@@ -68,6 +69,49 @@ jobs:
       - name: Build
         working-directory: host
         run: cmake --build build -j "$(sysctl -n hw.ncpu)" -- -k 0 2>&1 | tee build.log; exit "${PIPESTATUS[0]}"
+
+      - name: Bundle
+        working-directory: host
+        env:
+          SHOULD_SIGN: 'false'
+        run: |
+          cmake --install build --prefix "$PWD/stage"
+          app="$PWD/stage/UmbraHost.app"
+          test -x "$app/Contents/MacOS/UmbraHost"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist"
+
+      - name: Smoke test
+        working-directory: host
+        run: |
+          # A copy signed ad hoc, as Apple silicon runs nothing unsigned; install.sh signs for real.
+          cp -R stage/UmbraHost.app "$RUNNER_TEMP/smoke.app"
+          codesign --force --deep --sign - "$RUNNER_TEMP/smoke.app"
+          exe="$RUNNER_TEMP/smoke.app/Contents/MacOS/UmbraHost"
+          "$exe" --version
+          # The supervisor must refuse to run as anyone but root.
+          if "$exe" --macos-session-supervisor; then echo "supervisor ran as non-root" >&2; exit 1; fi
+          otool -L "$exe" | grep -v -E '^\s*(/System|/usr/lib|@executable_path|@rpath)' | tail -n +2 \
+            | { if grep .; then echo "links outside the bundle" >&2; exit 1; fi; }
+
+      - name: Package
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          commit="${{ steps.version.outputs.commit }}"
+          out="$RUNNER_TEMP/UmbraHost-macOS"
+          mkdir -p "$out"
+          ditto host/stage/UmbraHost.app "$out/UmbraHost.app"
+          cp packaging/macos-host/install.sh packaging/macos-host/uninstall.sh \
+             packaging/macos-host/dev.totaie.umbra.host.plist packaging/macos-host/README.md "$out/"
+          echo "$version ($commit)" > "$out/VERSION"
+          mkdir -p dist
+          ditto -c -k --keepParent "$out" "dist/UmbraHost-$version-$commit-macOS-arm64.zip"
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: UmbraHost-macOS-arm64
+          path: dist/*.zip
+          if-no-files-found: error
 
       - name: Upload build log
         if: always()

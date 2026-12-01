@@ -11,11 +11,13 @@
 // standard includes
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <mutex>
 
 // platform includes
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <Foundation/Foundation.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <mach-o/dyld.h>
 #include <net/if_dl.h>
 #include <pwd.h>
@@ -90,6 +92,12 @@ namespace platf {
   }
 
   fs::path appdata() {
+    // Run as root by the session supervisor (the LaunchDaemon), the host keeps one configuration
+    // and one set of pairings for every session it is moved into, readable by root alone.
+    if (geteuid() == 0) {
+      return fs::path {"/Library/Application Support/Umbra Host"};
+    }
+
     const char *homedir;
     if ((homedir = getenv("HOME")) == nullptr) {
       homedir = getpwuid(geteuid())->pw_dir;
@@ -303,12 +311,46 @@ namespace platf {
     // Unimplemented
   }
 
+  namespace {
+    std::mutex display_power_mutex;
+    IOPMAssertionID display_awake_assertion = kIOPMNullAssertionID;
+  }  // namespace
+
+  void wake_display() {
+    // Local user activity turns a sleeping display on, as touching the mouse would; remote
+    // activity would leave it dark, and a dark display gives capture nothing.
+    IOPMAssertionID activity = kIOPMNullAssertionID;
+    if (IOPMAssertionDeclareUserActivity(CFSTR("Umbra Host stream"), kIOPMUserActiveLocal, &activity) == kIOReturnSuccess) {
+      IOPMAssertionRelease(activity);
+    } else {
+      BOOST_LOG(warning) << "Couldn't wake the display"sv;
+    }
+  }
+
   void streaming_will_start() {
-    // Nothing to do
+    wake_display();
+
+    std::lock_guard lock {display_power_mutex};
+    if (display_awake_assertion == kIOPMNullAssertionID) {
+      auto rc = IOPMAssertionCreateWithName(
+        kIOPMAssertPreventUserIdleDisplaySleep,
+        kIOPMAssertionLevelOn,
+        CFSTR("Umbra Host is streaming this screen"),
+        &display_awake_assertion
+      );
+      if (rc != kIOReturnSuccess) {
+        BOOST_LOG(warning) << "Couldn't keep the display awake while streaming: 0x"sv << std::hex << rc;
+        display_awake_assertion = kIOPMNullAssertionID;
+      }
+    }
   }
 
   void streaming_will_stop() {
-    // Nothing to do
+    std::lock_guard lock {display_power_mutex};
+    if (display_awake_assertion != kIOPMNullAssertionID) {
+      IOPMAssertionRelease(display_awake_assertion);
+      display_awake_assertion = kIOPMNullAssertionID;
+    }
   }
 
   void restart_on_exit() {
