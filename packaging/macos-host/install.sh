@@ -13,9 +13,16 @@
 #                           Sign-in for the host's web UI (https://localhost:47990 on the Mac).
 #                           Otherwise the web UI asks you to choose one the first time.
 #   --app PATH              Install this UmbraHost.app instead of the one beside this script.
+#   --update                What update.sh passes: no prompts, and leave the update
+#                           LaunchDaemon (which is running this) alone but for its files.
+#
+# It also installs update.sh and a LaunchDaemon that runs it at boot and every six hours, so
+# after the first install the host keeps itself current from GitHub releases.
 set -euo pipefail
 
 LABEL="dev.totaie.umbra.host"
+UPDATE_LABEL="dev.totaie.umbra.host-update"
+UPDATE_PLIST="/Library/LaunchDaemons/$UPDATE_LABEL.plist"
 BUNDLE_ID="dev.totaie.umbra.host"
 APP_DEST="/Applications/Umbra Host.app"
 EXE="$APP_DEST/Contents/MacOS/UmbraHost"
@@ -31,6 +38,7 @@ app_src="$here/UmbraHost.app"
 pairing_token=""
 web_user=""
 web_password=""
+updating=0
 
 say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[33mwarning:\033[0m %s\n' "$*" >&2; }
@@ -42,6 +50,7 @@ while [[ $# -gt 0 ]]; do
     --web-user) web_user="${2:?}"; shift 2 ;;
     --web-password) web_password="${2:?}"; shift 2 ;;
     --app) app_src="${2:?}"; shift 2 ;;
+    --update) updating=1; shift ;;
     -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
     *) die "unknown option: $1 (see --help)" ;;
   esac
@@ -174,6 +183,29 @@ say "Installing the LaunchDaemon"
 install -m 644 -o root -g wheel "$here/$LABEL.plist" "$PLIST"
 launchctl enable "system/$LABEL"
 launchctl bootstrap system "$PLIST"
+
+# --- Updates ----------------------------------------------------------------------------------
+# What is installed, for update.sh to compare releases against.
+if [[ -f "$here/VERSION" ]]; then
+  install -m 644 -o root -g wheel "$here/VERSION" "$DATA/installed-version"
+fi
+if [[ -f "$here/update.sh" ]]; then
+  say "Installing the updater (checks GitHub at boot and every six hours)"
+  install -m 755 -o root -g wheel "$here/update.sh" "$DATA/update.sh"
+  install -m 644 -o root -g wheel "$here/$UPDATE_LABEL.plist" "$UPDATE_PLIST"
+  # Run by update.sh, this is that LaunchDaemon's own job: booting it out would end the
+  # install half way. The new files are used from its next run.
+  if [[ $updating -eq 0 ]]; then
+    launchctl bootout "system/$UPDATE_LABEL" 2>/dev/null || true
+    launchctl enable "system/$UPDATE_LABEL"
+    launchctl bootstrap system "$UPDATE_PLIST" || warn "couldn't start the updater; run: sudo launchctl bootstrap system $UPDATE_PLIST"
+  fi
+fi
+
+if [[ $updating -eq 1 ]]; then
+  say "Updated to $(cat "$here/VERSION" 2>/dev/null || echo 'the new build')"
+  exit 0
+fi
 
 # --- Permissions ------------------------------------------------------------------------------
 console_user="$(stat -f %Su /dev/console)"

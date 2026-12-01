@@ -18,8 +18,14 @@ Both options are optional, and only needed the first time:
 - **`--web-user` and `--web-password`** set the sign-in for the web UI at https://localhost:47990
   on the Mac.
 
-Running `install.sh` again with a newer build updates the host and keeps its pairings, settings
-and permissions.
+Download the zip from the newest release at https://github.com/Totaie/umbra/releases.
+
+**Updates are automatic.** `install.sh` also installs `update.sh` and a LaunchDaemon that runs it
+at boot and every six hours: it takes the newest release's `UmbraHost-…-macOS-arm64.zip`, checks it
+against the SHA-256 GitHub publishes, and installs it with the same script, keeping pairings,
+settings and permissions. It never restarts a host someone is streaming from; it tries again on
+its next run. To update right away: `sudo "/Library/Application Support/Umbra Host/update.sh"`
+(`--check` only says what it would do). It logs to `/Library/Logs/Umbra Host/update.log`.
 
 **Once, on the Mac itself**, allow **Umbra Host** in two places, then restart the host with
 `sudo launchctl kickstart -k system/dev.totaie.umbra.host`:

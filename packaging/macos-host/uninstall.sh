@@ -13,9 +13,11 @@ LOGS="/Library/Logs/Umbra Host"
 
 [[ $EUID -eq 0 ]] || { echo "run this with sudo" >&2; exit 1; }
 
+launchctl bootout "system/$LABEL-update" 2>/dev/null || true
 launchctl bootout "system/$LABEL" 2>/dev/null || true
 pkill -x UmbraHost 2>/dev/null || true
-rm -f "/Library/LaunchDaemons/$LABEL.plist"
+rm -f "/Library/LaunchDaemons/$LABEL.plist" "/Library/LaunchDaemons/$LABEL-update.plist"
+rm -f "$DATA/update.sh" "$DATA/installed-version"
 
 fw=/usr/libexec/ApplicationFirewall/socketfilterfw
 [[ -x "$fw" ]] && "$fw" --remove "$APP/Contents/MacOS/UmbraHost" >/dev/null 2>&1 || true

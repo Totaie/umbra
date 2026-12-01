@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.totaie.umbra.host-update</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Library/Application Support/Umbra Host/update.sh</string>
+  </array>
+  <!-- At boot, and every six hours. update.sh does nothing unless there is a newer
+       release, and never restarts a host someone is streaming from. -->
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartInterval</key>
+  <integer>21600</integer>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>Nice</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>/Library/Logs/Umbra Host/update.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Library/Logs/Umbra Host/update.log</string>
+</dict>
+</plist>
