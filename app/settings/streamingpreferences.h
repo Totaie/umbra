@@ -184,6 +184,7 @@ public:
     Q_PROPERTY(int bitrateKbps MEMBER bitrateKbps NOTIFY bitrateChanged)
     Q_PROPERTY(bool autoAdjustBitrate MEMBER autoAdjustBitrate NOTIFY autoAdjustBitrateChanged)
     Q_PROPERTY(bool enableSunshineAbr MEMBER enableSunshineAbr NOTIFY enableSunshineAbrChanged)
+    Q_PROPERTY(bool adaptiveBitrate MEMBER adaptiveBitrate NOTIFY adaptiveBitrateChanged)
     Q_PROPERTY(bool ignoreAspectRatio MEMBER ignoreAspectRatio NOTIFY ignoreAspectRatioChanged)
     Q_PROPERTY(bool enableVsync MEMBER enableVsync NOTIFY enableVsyncChanged)
     Q_PROPERTY(bool gameOptimizations MEMBER gameOptimizations NOTIFY gameOptimizationsChanged)
@@ -270,6 +271,7 @@ public:
     int bitrateKbps;
     bool autoAdjustBitrate;
     bool enableSunshineAbr;
+    bool adaptiveBitrate;
     bool ignoreAspectRatio;
     bool enableVsync;
     bool gameOptimizations;
@@ -362,6 +364,7 @@ signals:
     void bitrateChanged();
     void autoAdjustBitrateChanged();
     void enableSunshineAbrChanged();
+    void adaptiveBitrateChanged();
     void ignoreAspectRatioChanged();
     void enableVsyncChanged();
     void gameOptimizationsChanged();

@@ -159,6 +159,65 @@ private:
     std::shared_ptr<std::atomic_int> m_CurrentBitrateKbps;
 };
 
+// Applies one bitrate decision of the local controller through the host's runtime
+// /bitrate endpoint, off the streaming thread (it is an HTTPS round trip).
+class LocalBitrateTask : public QRunnable
+{
+public:
+    LocalBitrateTask(NvAddress address,
+                     uint16_t httpsPort,
+                     QSslCertificate serverCert,
+                     QString uuid,
+                     QString clientName,
+                     int bitrateKbps,
+                     std::shared_ptr<std::atomic_bool> inFlight,
+                     std::shared_ptr<std::atomic_int> currentBitrateKbps,
+                     std::shared_ptr<std::atomic_bool> failed)
+        : m_Address(address),
+          m_HttpsPort(httpsPort),
+          m_ServerCert(serverCert),
+          m_Uuid(uuid),
+          m_ClientName(clientName),
+          m_BitrateKbps(bitrateKbps),
+          m_InFlight(inFlight),
+          m_CurrentBitrateKbps(currentBitrateKbps),
+          m_Failed(failed)
+    {
+    }
+
+    virtual void run() override
+    {
+        try {
+            NvHTTP http(m_Address, m_HttpsPort, m_ServerCert, true, nullptr, m_Uuid);
+            http.openConnectionToString(http.m_BaseUrlHttps,
+                                        "bitrate",
+                                        QString("bitrate=%1&clientname=%2").arg(m_BitrateKbps).arg(m_ClientName),
+                                        5000,
+                                        NvHTTP::NVLL_VERBOSE);
+            m_CurrentBitrateKbps->store(m_BitrateKbps);
+            qInfo() << "Adaptive bitrate: now" << m_BitrateKbps << "Kbps";
+        }
+        catch (const std::exception& e) {
+            // A host without the runtime endpoint: stop asking for the rest of the session.
+            qWarning() << "Adaptive bitrate: host refused a bitrate change, giving up:" << e.what();
+            m_Failed->store(true);
+        }
+
+        m_InFlight->store(false);
+    }
+
+private:
+    NvAddress m_Address;
+    uint16_t m_HttpsPort;
+    QSslCertificate m_ServerCert;
+    QString m_Uuid;
+    QString m_ClientName;
+    int m_BitrateKbps;
+    std::shared_ptr<std::atomic_bool> m_InFlight;
+    std::shared_ptr<std::atomic_int> m_CurrentBitrateKbps;
+    std::shared_ptr<std::atomic_bool> m_Failed;
+};
+
 QString fileMappingStateName(OverlayMenuPanel::FileMappingState state)
 {
     return FileMappingUx::stateName(state);
@@ -975,6 +1034,11 @@ Session::Session(NvComputer* computer, NvApp& app, StreamingPreferences *prefere
       m_PendingMicToggle(false),
             m_SunshineAbrEnabled(false),
             m_LastAbrFeedbackTicks(0),
+            m_LocalAbrEnabled(false),
+            m_LocalAbrMaxKbps(0),
+            m_LocalAbrLastChangeTicks(0),
+            m_LocalAbrCleanIntervals(0),
+            m_LocalAbrFailed(std::make_shared<std::atomic_bool>(false)),
             m_AbrFeedbackInFlight(std::make_shared<std::atomic_bool>(false)),
             m_AbrCurrentBitrateKbps(std::make_shared<std::atomic_int>(0)),
       m_Toast(nullptr),
@@ -2771,11 +2835,136 @@ void Session::requestRuntimeBitrateChange(int bitrateKbps)
     }
 }
 
+void Session::startLocalAbr()
+{
+    // Only Umbra Host is known to take a bitrate change mid-stream.
+    if (m_Computer->hostVersion.isEmpty()) {
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "Adaptive bitrate off: the host can't change bitrate during a stream");
+        return;
+    }
+
+    const RTP_VIDEO_STATS* videoStats = LiGetRTPVideoStats();
+    if (videoStats != nullptr) {
+        memcpy(&m_LastAbrVideoStats, videoStats, sizeof(m_LastAbrVideoStats));
+    }
+    else {
+        memset(&m_LastAbrVideoStats, 0, sizeof(m_LastAbrVideoStats));
+    }
+
+    m_LocalAbrMaxKbps = m_StreamConfig.bitrate;
+    m_AbrCurrentBitrateKbps->store(m_StreamConfig.bitrate);
+    m_AbrFeedbackInFlight->store(false);
+    m_LocalAbrFailed->store(false);
+    m_LocalAbrCleanIntervals = 0;
+    m_LocalAbrLastChangeTicks = SDL_GetTicks();
+    m_LastAbrFeedbackTicks = SDL_GetTicks();
+    m_LocalAbrEnabled = true;
+
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "Adaptive bitrate on: up to %d Kbps, lowered when packets are lost",
+                m_LocalAbrMaxKbps);
+}
+
+void Session::runLocalAbr()
+{
+    if (m_LocalAbrFailed->load()) {
+        m_LocalAbrEnabled = false;
+        return;
+    }
+    // A change still being applied; its effect isn't in the numbers yet.
+    if (m_AbrFeedbackInFlight->load()) {
+        return;
+    }
+
+    const RTP_VIDEO_STATS* videoStats = LiGetRTPVideoStats();
+    if (videoStats == nullptr) {
+        return;
+    }
+
+    const uint32_t deltaVideo = videoStats->packetCountVideo - m_LastAbrVideoStats.packetCountVideo;
+    const uint32_t deltaFec = videoStats->packetCountFec - m_LastAbrVideoStats.packetCountFec;
+    const uint32_t deltaFecFailed = videoStats->packetCountFecFailed - m_LastAbrVideoStats.packetCountFecFailed;
+    const uint32_t deltaOos = videoStats->packetCountOOS - m_LastAbrVideoStats.packetCountOOS;
+    const uint32_t deltaInvalid = videoStats->packetCountInvalid - m_LastAbrVideoStats.packetCountInvalid;
+    const uint32_t deltaFecInvalid = videoStats->packetCountFecInvalid - m_LastAbrVideoStats.packetCountFecInvalid;
+    memcpy(&m_LastAbrVideoStats, videoStats, sizeof(m_LastAbrVideoStats));
+
+    const Uint32 now = SDL_GetTicks();
+
+    // The host rebuilds its encoder for a new bitrate; give that, and the network,
+    // a moment before judging the new rate.
+    if (now - m_LocalAbrLastChangeTicks < LOCAL_ABR_SETTLE_MS) {
+        return;
+    }
+
+    const uint64_t packetCount = static_cast<uint64_t>(deltaVideo) + deltaFec;
+    // A still desktop sends next to nothing, and next to nothing says nothing about
+    // what the link can carry.
+    if (packetCount < 50) {
+        return;
+    }
+
+    const uint64_t lossIndicators = static_cast<uint64_t>(deltaFecFailed) + deltaOos + deltaInvalid + deltaFecInvalid;
+    const double loss = (static_cast<double>(lossIndicators) * 100.0) / packetCount;
+    const int current = m_AbrCurrentBitrateKbps->load();
+    int target = current;
+
+    if (loss >= 2.0) {
+        // Down quickly and by more the worse it is: every lost packet is a corrupted
+        // picture until the next keyframe, which is what reads as flicker.
+        const double factor = loss >= 10.0 ? 0.6 : loss >= 5.0 ? 0.75 : 0.85;
+        target = qMax(LOCAL_ABR_MIN_KBPS, static_cast<int>(current * factor));
+        m_LocalAbrCleanIntervals = 0;
+    }
+    else if (loss < 0.5) {
+        // Up slowly, and only after a while with nothing lost.
+        if (++m_LocalAbrCleanIntervals >= LOCAL_ABR_CLEAN_INTERVALS_TO_RAISE && current < m_LocalAbrMaxKbps) {
+            target = qMin(m_LocalAbrMaxKbps, static_cast<int>(current * 1.15) + 500);
+            m_LocalAbrCleanIntervals = 0;
+        }
+    }
+    else {
+        m_LocalAbrCleanIntervals = 0;
+    }
+
+    // Round so tiny steps don't each cost an encoder rebuild.
+    target = (target / 500) * 500;
+    if (target == current || qAbs(target - current) < 500) {
+        return;
+    }
+
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "Adaptive bitrate: %.1f%% packet loss at %d Kbps, changing to %d Kbps",
+                loss, current, target);
+
+    QString clientName = QHostInfo::localHostName();
+    if (!m_Computer->uuid.isEmpty()) {
+        QString pairname = NvComputer::getPairname(m_Computer->uuid);
+        if (!pairname.isEmpty()) {
+            clientName = pairname;
+        }
+    }
+
+    m_LocalAbrLastChangeTicks = now;
+    m_AbrFeedbackInFlight->store(true);
+    QThreadPool::globalInstance()->start(new LocalBitrateTask(m_Computer->activeAddress,
+                                                              m_Computer->activeHttpsPort,
+                                                              m_Computer->serverCert,
+                                                              m_Computer->uuid,
+                                                              clientName,
+                                                              target,
+                                                              m_AbrFeedbackInFlight,
+                                                              m_AbrCurrentBitrateKbps,
+                                                              m_LocalAbrFailed));
+}
+
 void Session::startSunshineAbr()
 {
     m_SunshineAbrEnabled = false;
+    m_LocalAbrEnabled = false;
 
-    if (!m_Preferences->enableSunshineAbr || !m_Computer) {
+    if (!(m_Preferences->adaptiveBitrate || m_Preferences->enableSunshineAbr) || !m_Computer) {
         return;
     }
 
@@ -2784,8 +2973,8 @@ void Session::startSunshineAbr()
 
         int hostMaxBitrate = 0;
         if (!http.getAbrCapabilities(&hostMaxBitrate)) {
-            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                        "Host does not advertise Sunshine ABR support");
+            // The host won't decide; decide here instead.
+            startLocalAbr();
             return;
         }
 
@@ -2825,6 +3014,7 @@ void Session::startSunshineAbr()
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                     "Sunshine ABR unavailable: %s",
                     e.what());
+        startLocalAbr();
     }
     catch (...) {
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
@@ -2834,6 +3024,8 @@ void Session::startSunshineAbr()
 
 void Session::stopSunshineAbr()
 {
+    m_LocalAbrEnabled = false;
+
     if (!m_SunshineAbrEnabled || !m_Computer) {
         m_SunshineAbrEnabled = false;
         return;
@@ -4381,14 +4573,20 @@ void Session::exec()
 
     constexpr Uint32 ABR_FEEDBACK_INTERVAL_MS = 3000;
     auto processSunshineAbrFeedback = [this]() {
-        if (!m_SunshineAbrEnabled) {
+        if (!m_SunshineAbrEnabled && !m_LocalAbrEnabled) {
             return;
         }
 
         const Uint32 now = SDL_GetTicks();
-        if (now - m_LastAbrFeedbackTicks >= ABR_FEEDBACK_INTERVAL_MS) {
+        const Uint32 interval = m_LocalAbrEnabled ? LOCAL_ABR_INTERVAL_MS : ABR_FEEDBACK_INTERVAL_MS;
+        if (now - m_LastAbrFeedbackTicks >= interval) {
             m_LastAbrFeedbackTicks = now;
-            sendSunshineAbrFeedback();
+            if (m_LocalAbrEnabled) {
+                runLocalAbr();
+            }
+            else {
+                sendSunshineAbrFeedback();
+            }
         }
     };
 

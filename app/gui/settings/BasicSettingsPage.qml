@@ -687,10 +687,10 @@ Column {
         }
 
         ToggleRow {
-            title: qsTr("Smart bitrate with Sunshine")
-            description: qsTr("Allows Sunshine to automatically adjust stream bitrate up to the selected video bitrate when the host supports ABR.")
-            checked: StreamingPreferences.enableSunshineAbr
-            onToggled: function(value) { StreamingPreferences.enableSunshineAbr = value }
+            title: qsTr("Adapt bitrate to the connection")
+            description: qsTr("Lowers the bitrate when packets are being lost, and raises it again up to the bitrate above once the connection keeps up. Stops the picture breaking up on slower links, such as over the internet.")
+            checked: StreamingPreferences.adaptiveBitrate
+            onToggled: function(value) { StreamingPreferences.adaptiveBitrate = value }
         }
     }
 

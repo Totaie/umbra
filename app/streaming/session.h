@@ -341,6 +341,10 @@ private:
 
     void startSunshineAbr();
     void stopSunshineAbr();
+    // Adaptive bitrate decided here, for hosts that take runtime bitrate changes but
+    // don't run a controller of their own (Umbra Host).
+    void startLocalAbr();
+    void runLocalAbr();
     void sendSunshineAbrFeedback();
     void startFileMappingUxProbe();
     void processFileMappingUxProbeResult();
@@ -426,6 +430,15 @@ private:
     RTP_VIDEO_STATS m_LastAbrVideoStats;
     std::shared_ptr<std::atomic_bool> m_AbrFeedbackInFlight;
     std::shared_ptr<std::atomic_int> m_AbrCurrentBitrateKbps;
+    bool m_LocalAbrEnabled;
+    int m_LocalAbrMaxKbps;
+    Uint32 m_LocalAbrLastChangeTicks;
+    int m_LocalAbrCleanIntervals;
+    std::shared_ptr<std::atomic_bool> m_LocalAbrFailed;
+    static constexpr Uint32 LOCAL_ABR_INTERVAL_MS = 1000;
+    static constexpr Uint32 LOCAL_ABR_SETTLE_MS = 2500;
+    static constexpr int LOCAL_ABR_MIN_KBPS = 3000;
+    static constexpr int LOCAL_ABR_CLEAN_INTERVALS_TO_RAISE = 10;
     OverlayMenuPanel* m_MenuPanel; // Qt-based overlay menu window
     OverlayMenuButton* m_MenuButton; // Qt-based floating menu button
     OverlayToast* m_Toast;           // Qt-based toast notification
