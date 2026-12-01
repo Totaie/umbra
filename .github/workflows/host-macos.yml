@@ -3,10 +3,6 @@ name: Umbra Host (macOS)
 on:
   push:
     branches: [macos-host]
-    paths:
-      - 'host/**'
-      - '.github/workflows/host-macos.yml'
-      - 'app/version.txt'
   workflow_dispatch:
 
 permissions:
