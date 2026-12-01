@@ -244,6 +244,15 @@ namespace platf::macos {
 
       IOPMAssertionID sleep_assertion = kIOPMNullAssertionID;
       bool stopping = false;
+      std::string last_note;
+
+      /// Logs a waiting message once, not every two seconds while it stays true.
+      void log_once(const std::string &note) {
+        if (note != last_note) {
+          log("%s", note.c_str());
+          last_note = note;
+        }
+      }
 
       std::vector<std::string> worker_environment(const session_t &session) const {
         std::vector<std::string> env;
@@ -260,24 +269,17 @@ namespace platf::macos {
       /// Starts a worker in this session. False if the session isn't ready for one yet.
       bool spawn(const session_t &session) {
         std::vector<std::string> args;
-        if (session.login_window) {
-          auto loginwindow = loginwindow_for(0);
+        if (session.login_window || user_spawn_bsexec) {
+          // bsexec joins the session of a process in it: that session's loginwindow, which runs as
+          // root at the login window and as the user on their desktop.
+          auto loginwindow = loginwindow_for(session.login_window ? 0 : session.uid);
           if (!loginwindow) {
-            log("the login window has no loginwindow process yet; waiting");
+            log_once("no loginwindow process for " + session.describe() + " yet; waiting");
             return false;
           }
           args = {"/bin/launchctl", "bsexec", std::to_string(*loginwindow), exe};
         } else {
-          auto loginwindow = loginwindow_for(session.uid);
-          if (!loginwindow) {
-            log("%s is still starting; waiting", session.describe().c_str());
-            return false;
-          }
-          if (user_spawn_bsexec) {
-            args = {"/bin/launchctl", "bsexec", std::to_string(*loginwindow), exe};
-          } else {
-            args = {"/bin/launchctl", "asuser", std::to_string(session.uid), exe};
-          }
+          args = {"/bin/launchctl", "asuser", std::to_string(session.uid), exe};
         }
         args.insert(args.end(), worker_args.begin(), worker_args.end());
 
@@ -322,6 +324,7 @@ namespace platf::macos {
           return false;
         }
 
+        last_note.clear();
         worker = pid;
         worker_session = session;
         worker_started = clock::now();
@@ -510,16 +513,18 @@ namespace platf::macos {
     supervisor.hold_awake(allow_sleep);
     stop_strays(supervisor.exe);
 
-    // Signals arrive as run loop events, so stopping never races a reconcile.
+    // Signals arrive as run loop events, so stopping never races a reconcile. Blocks copy what
+    // they capture, so they hold a pointer to the supervisor rather than a const copy of it.
+    supervisor_t *const sup = &supervisor;
     std::vector<dispatch_source_t> signal_sources;
     for (int sig : {SIGTERM, SIGINT, SIGHUP}) {
       signal(sig, SIG_IGN);
       auto source = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, sig, 0, dispatch_get_main_queue());
       dispatch_source_set_event_handler(source, ^{
         log("asked to stop (signal %d)", sig);
-        supervisor.stopping = true;
-        supervisor.stop_worker("the supervisor is stopping");
-        supervisor.release_awake();
+        sup->stopping = true;
+        sup->stop_worker("the supervisor is stopping");
+        sup->release_awake();
         std::exit(0);
       });
       dispatch_resume(source);
@@ -528,7 +533,7 @@ namespace platf::macos {
     {
       auto source = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGCHLD, 0, dispatch_get_main_queue());
       dispatch_source_set_event_handler(source, ^{
-        supervisor.reconcile();
+        sup->reconcile();
       });
       dispatch_resume(source);
       signal_sources.push_back(source);

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 // local includes
@@ -81,24 +82,31 @@ namespace platf::display_helpers {
   }
 
   void apply_display_geometry(display_t &display, CGRect selected_display_bounds, CGRect desktop_bounds) {
-    display.offset_x = static_cast<int>(selected_display_bounds.origin.x);
-    display.offset_y = static_cast<int>(selected_display_bounds.origin.y);
+    // This tree's display_t has no desktop origin of its own, so offsets are from the desktop's
+    // top-left corner, which can be negative on macOS when a screen sits left of or above the main.
+    display.offset_x = static_cast<int>(selected_display_bounds.origin.x - desktop_bounds.origin.x);
+    display.offset_y = static_cast<int>(selected_display_bounds.origin.y - desktop_bounds.origin.y);
     display.logical_width = static_cast<int>(selected_display_bounds.size.width);
     display.logical_height = static_cast<int>(selected_display_bounds.size.height);
-    display.env_offset_x = static_cast<int>(desktop_bounds.origin.x);
-    display.env_offset_y = static_cast<int>(desktop_bounds.origin.y);
     display.env_logical_width = static_cast<int>(desktop_bounds.size.width);
     display.env_logical_height = static_cast<int>(desktop_bounds.size.height);
     display.env_width = display.env_logical_width;
     display.env_height = display.env_logical_height;
   }
 
+  namespace {
+    std::string desktop_origin_note(CGDirectDisplayID display_id) {
+      const auto bounds = active_desktop_bounds(display_id);
+      return std::to_string(static_cast<int>(bounds.origin.x)) + "x" + std::to_string(static_cast<int>(bounds.origin.y));
+    }
+  }  // namespace
+
   void init_display_geometry(display_t &display, CGDirectDisplayID display_id) {
     apply_display_geometry(display, CGDisplayBounds(display_id), active_desktop_bounds(display_id));
 
     BOOST_LOG(debug) << "Selected display bounds: "sv << display.offset_x << 'x' << display.offset_y << ' '
                      << display.logical_width << 'x' << display.logical_height;
-    BOOST_LOG(debug) << "Active desktop bounds: "sv << display.env_offset_x << 'x' << display.env_offset_y << ' '
+    BOOST_LOG(debug) << "Active desktop bounds: "sv << desktop_origin_note(display_id) << ' '
                      << display.env_logical_width << 'x' << display.env_logical_height;
   }
 }  // namespace platf::display_helpers

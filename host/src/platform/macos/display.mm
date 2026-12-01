@@ -40,6 +40,35 @@
 #include "src/video.h"
 #undef AVMediaType
 
+// CoreGraphics' virtual displays are private API (as used by Chromium's tests and DeskPad). The
+// classes are looked up at run time, so a macOS without them fails softly instead of at link.
+@interface CGVirtualDisplayDescriptor: NSObject
+@property (nonatomic) unsigned int vendorID;
+@property (nonatomic) unsigned int productID;
+@property (nonatomic) unsigned int serialNum;
+@property (nonatomic) unsigned int maxPixelsWide;
+@property (nonatomic) unsigned int maxPixelsHigh;
+@property (nonatomic, strong) NSString *name;
+@property (nonatomic) CGSize sizeInMillimeters;
+@property (nonatomic, strong) id queue;
+@property (nonatomic, copy) id terminationHandler;
+@end
+
+@interface CGVirtualDisplayMode: NSObject
+- (instancetype)initWithWidth:(unsigned int)width height:(unsigned int)height refreshRate:(double)refreshRate;
+@end
+
+@interface CGVirtualDisplaySettings: NSObject
+@property (nonatomic, strong) NSArray *modes;
+@property (nonatomic) unsigned int hiDPI;
+@end
+
+@interface CGVirtualDisplay: NSObject
+- (instancetype)initWithDescriptor:(CGVirtualDisplayDescriptor *)descriptor;
+- (BOOL)applySettings:(CGVirtualDisplaySettings *)settings;
+@property (nonatomic, readonly) unsigned int displayID;
+@end
+
 namespace platf {
   using namespace std::literals;
 
@@ -498,6 +527,101 @@ namespace platf {
     }
   };
 
+
+  namespace {
+    /// The virtual display made for a Mac with no screen; it lasts as long as this process.
+    id headless_display = nil;
+
+    uint32_t active_display_count() {
+      uint32_t count = 0;
+      if (CGGetActiveDisplayList(0, nullptr, &count) != kCGErrorSuccess) {
+        return 0;
+      }
+      return count;
+    }
+
+    /// Displays attached at all, asleep or not.
+    uint32_t online_display_count() {
+      uint32_t count = 0;
+      if (CGGetOnlineDisplayList(0, nullptr, &count) != kCGErrorSuccess) {
+        return 0;
+      }
+      return count;
+    }
+
+    /**
+     * @brief Gives a Mac with no active display one to stream: a virtual display at the client's
+     * resolution. A Mac Studio with its monitor unplugged or switched off has nothing to capture.
+     * Set UMBRA_NO_VIRTUAL_DISPLAY=1 to turn this off.
+     * @return The virtual display's id, if one exists.
+     */
+    std::optional<CGDirectDisplayID> ensure_headless_display(const video::config_t &config) {
+      if (headless_display != nil) {
+        return [(CGVirtualDisplay *) headless_display displayID];
+      }
+      if (const char *off = getenv("UMBRA_NO_VIRTUAL_DISPLAY"); off && *off && *off != '0') {
+        return std::nullopt;
+      }
+
+      Class descriptor_class = NSClassFromString(@"CGVirtualDisplayDescriptor");
+      Class mode_class = NSClassFromString(@"CGVirtualDisplayMode");
+      Class settings_class = NSClassFromString(@"CGVirtualDisplaySettings");
+      Class display_class = NSClassFromString(@"CGVirtualDisplay");
+      if (!descriptor_class || !mode_class || !settings_class || !display_class) {
+        BOOST_LOG(warning) << "This macOS has no virtual displays; with no screen attached there is nothing to stream"sv;
+        return std::nullopt;
+      }
+
+      const unsigned width = config.width > 0 ? static_cast<unsigned>(config.width) : 1920;
+      const unsigned height = config.height > 0 ? static_cast<unsigned>(config.height) : 1080;
+      const double refresh = config.framerate > 0 ? config.framerate : 60;
+
+      @try {
+        CGVirtualDisplayDescriptor *descriptor = [[descriptor_class alloc] init];
+        descriptor.queue = dispatch_queue_create("dev.totaie.umbra.virtual-display", DISPATCH_QUEUE_SERIAL);
+        descriptor.name = @"Umbra Virtual Display";
+        descriptor.vendorID = 0x1209;  // pid.codes, a non-zero vendor macOS 14 requires
+        descriptor.productID = 0x5542;
+        descriptor.serialNum = 1;
+        descriptor.maxPixelsWide = width;
+        descriptor.maxPixelsHigh = height;
+        // macOS 27 wants a panel at least ~120 mm on its short side; this is a 27" 16:9 screen.
+        descriptor.sizeInMillimeters = CGSizeMake(597, 336);
+
+        CGVirtualDisplay *display = [[display_class alloc] initWithDescriptor:descriptor];
+        [descriptor release];
+        if (!display) {
+          BOOST_LOG(error) << "macOS refused to create a virtual display"sv;
+          return std::nullopt;
+        }
+
+        CGVirtualDisplaySettings *settings = [[settings_class alloc] init];
+        CGVirtualDisplayMode *mode = [[mode_class alloc] initWithWidth:width height:height refreshRate:refresh];
+        settings.hiDPI = 0;
+        settings.modes = @[mode];
+        [mode release];
+        BOOL applied = [display applySettings:settings];
+        [settings release];
+        if (!applied) {
+          BOOST_LOG(error) << "macOS refused the virtual display's mode "sv << width << 'x' << height << '@' << refresh;
+          [display release];
+          return std::nullopt;
+        }
+
+        headless_display = display;
+        const CGDirectDisplayID virtual_id = display.displayID;
+        for (int i = 0; i < 60 && active_display_count() == 0; ++i) {
+          std::this_thread::sleep_for(50ms);
+        }
+        BOOST_LOG(info) << "No display was active, so streaming a virtual one: "sv << width << 'x' << height << '@' << refresh << " (id "sv << virtual_id << ')';
+        return virtual_id;
+      } @catch (NSException *exception) {
+        BOOST_LOG(error) << "Creating a virtual display failed: "sv << exception.reason.UTF8String;
+        return std::nullopt;
+      }
+    }
+  }  // namespace
+
   std::shared_ptr<display_t> display(
     platf::mem_type_e hwdevice_type,
     const std::string &display_name,
@@ -513,19 +637,25 @@ namespace platf {
     // Light a sleeping display first: until it's on, it isn't in the active list and
     // ScreenCaptureKit can't see it.
     wake_display();
-    for (int i = 0; i < 20; ++i) {
-      uint32_t active = 0;
-      if (CGGetActiveDisplayList(0, nullptr, &active) == kCGErrorSuccess && active > 0) {
-        break;
+    if (online_display_count() > 0) {
+      // A monitor can take a few seconds to come out of sleep.
+      for (int i = 0; i < 100 && active_display_count() == 0; ++i) {
+        std::this_thread::sleep_for(50ms);
       }
-      std::this_thread::sleep_for(50ms);
     }
     auto display_power_guard = std::make_unique<display_power_guard_t>();
 
     // Default to main display
     CGDirectDisplayID display_id = CGMainDisplayID();
 
-    if (const auto configured_display_id {parse_display_id(display_name)}) {
+    std::optional<CGDirectDisplayID> virtual_display;
+    if (online_display_count() == 0 || headless_display != nil) {
+      virtual_display = ensure_headless_display(config);
+    }
+
+    if (virtual_display) {
+      display_id = *virtual_display;
+    } else if (const auto configured_display_id {parse_display_id(display_name)}) {
       display_id = *configured_display_id;
     } else if (!display_name.empty()) {
       BOOST_LOG(warning) << "Configured display ["sv << display_name
@@ -603,6 +733,11 @@ namespace platf {
     for (NSDictionary *item in [AVVideo displayNames]) {
       NSString *name = item[@"name"];
       display_names.emplace_back(name.UTF8String);
+    }
+
+    // No screen at all: display() makes a virtual one, so there is still something to offer.
+    if (display_names.empty() && getenv("UMBRA_NO_VIRTUAL_DISPLAY") == nullptr) {
+      display_names.emplace_back("virtual");
     }
 
     return display_names;

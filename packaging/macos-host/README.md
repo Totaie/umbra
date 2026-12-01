@@ -82,6 +82,20 @@ Over a slow or TCP-based VPN (SonicWall NetExtender in TLS mode):
 - With **FileVault** on, the Mac's first unlock after a restart happens before macOS starts, and
   no remote tool can reach it. Unlock it once at the Mac, or use `sudo fdesetup authrestart` when
   restarting remotely.
+- **Typing at the login window** (after a logout, or "Switch User") may not work. Reports say
+  macOS 26.6.2 and later drop synthetic keystrokes there. The lock screen is unaffected, and it
+  is what you see after the Mac sleeps or you lock it. When you are logged out, sign in once with
+  Screen Sharing (Vesper), or at the Mac.
+- **The screen-recording reminder.** Every month or so macOS asks on the Mac's own screen whether
+  Umbra Host may keep recording; approve it through the stream. A Mac enrolled in MDM can suppress
+  it with `forceBypassScreenCaptureAlert`; that is a question for IT.
+- **With no monitor at all** (unplugged, or switched off at the wall), the host creates a virtual
+  display at the client's resolution. If that misbehaves, set `UMBRA_NO_VIRTUAL_DISPLAY=1` in the
+  plist's `EnvironmentVariables` and use an HDMI dummy plug instead.
+- **If the host can't see the screen in a user's session** (`sunshine.log` says it has no window
+  server session), add `--user-session-via-bsexec` after `--macos-session-supervisor` in the
+  plist, then `sudo launchctl bootout system/dev.totaie.umbra.host` and
+  `sudo launchctl bootstrap system /Library/LaunchDaemons/dev.totaie.umbra.host.plist`.
 - **Gamepads** aren't supported on macOS.
 
 ## Uninstall
