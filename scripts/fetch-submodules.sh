@@ -33,11 +33,15 @@ if ! git submodule update --init "$common"; then
     echo "Using ${published:0:8} with $(basename "$patch") instead." >&2
 
     git -C "$common" checkout --quiet "$published"
+fi
 
-    # Applied already if it comes back out cleanly.
-    if ! git -C "$common" apply --reverse --check "$patch" 2>/dev/null; then
-        git -C "$common" apply "$patch"
-    fi
+# The microphone is optional: without this a client whose microphone is on gives up
+# on a host that has none. Applied whichever commit the tree ended up on - it used to
+# be applied only in the fallback above, so once the pin named a published commit,
+# packages were built without it and couldn't connect to such a host at all.
+# Applied already if it comes back out cleanly.
+if ! git -C "$common" apply --reverse --check "$patch" 2>/dev/null; then
+    git -C "$common" apply "$patch"
 fi
 
 # Security fixes for moonlight-common-c that its upstream does not have yet, applied
