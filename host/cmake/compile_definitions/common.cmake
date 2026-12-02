@@ -112,6 +112,8 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/video_colorspace.h"
         "${CMAKE_SOURCE_DIR}/src/input.cpp"
         "${CMAKE_SOURCE_DIR}/src/input.h"
+        "${CMAKE_SOURCE_DIR}/src/automation.cpp"
+        "${CMAKE_SOURCE_DIR}/src/automation.h"
         "${CMAKE_SOURCE_DIR}/src/audio.cpp"
         "${CMAKE_SOURCE_DIR}/src/audio.h"
         "${CMAKE_SOURCE_DIR}/src/platform/common.h"
@@ -190,6 +192,13 @@ include_directories(
         ${Opus_INCLUDE_DIR}
         ${Boost_INCLUDE_DIRS}  # has to be the last, or we get runtime error on macOS ffmpeg encoder
 )
+
+# Screenshots for automation are PNG; with zlib they're compressed (src/automation.cpp).
+find_package(ZLIB)
+if(ZLIB_FOUND)
+    add_compile_definitions(SUNSHINE_HAS_ZLIB)
+    list(APPEND SUNSHINE_EXTERNAL_LIBRARIES ZLIB::ZLIB)
+endif()
 
 list(APPEND SUNSHINE_EXTERNAL_LIBRARIES
         ${MINIUPNP_LIBRARIES}

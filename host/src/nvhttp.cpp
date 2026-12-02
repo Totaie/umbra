@@ -45,6 +45,7 @@
 // local includes
 #include "clipboard_files.h"
 #include "self_update.h"
+#include "automation.h"
 #include "config.h"
 #include "display_device.h"
 #include "display_helper_integration.h"
@@ -5128,6 +5129,102 @@ namespace nvhttp {
     response->close_connection_after_response = true;
   }
 
+  // --- Automation: screenshots and input for AI assistants (src/automation.h) ----------
+
+  void automation_json(resp_https_t &response, SimpleWeb::StatusCode code, const nlohmann::json &body) {
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type", "application/json");
+    response->write(code, body.dump(), headers);
+    response->close_connection_after_response = true;
+  }
+
+  /// GET /actions/automation/displays: what can be captured, by index.
+  void getAutomationDisplays(resp_https_t response, req_https_t request) {
+    print_req<SunshineHTTPS>(request);
+    auto verified_client = get_verified_cert(request);
+    if (!has_client_perm(verified_client, PERM::view)) {
+      log_permission_denied("Automation displays"sv, "View stream"sv, verified_client, true);
+      response->write(SimpleWeb::StatusCode::client_error_unauthorized);
+      response->close_connection_after_response = true;
+      return;
+    }
+    automation_json(response, SimpleWeb::StatusCode::success_ok, {{"displays", automation::displays()}});
+  }
+
+  /// GET /actions/automation/screenshot?display=N&max_dim=PX: the display as PNG. Its
+  /// size, which is the coordinate space for input, is in X-Umbra-Width/Height.
+  void getAutomationScreenshot(resp_https_t response, req_https_t request) {
+    print_req<SunshineHTTPS>(request);
+    auto verified_client = get_verified_cert(request);
+    if (!has_client_perm(verified_client, PERM::view)) {
+      log_permission_denied("Automation screenshot"sv, "View stream"sv, verified_client, true);
+      response->write(SimpleWeb::StatusCode::client_error_unauthorized);
+      response->close_connection_after_response = true;
+      return;
+    }
+
+    auto args = request->parse_query_string();
+    int display = 0;
+    int max_dim = -1;
+    try {
+      if (auto it = args.find("display"); it != args.end()) {
+        display = std::stoi(it->second);
+      }
+      if (auto it = args.find("max_dim"); it != args.end()) {
+        max_dim = std::stoi(it->second);
+      }
+    } catch (...) {
+      automation_json(response, SimpleWeb::StatusCode::client_error_bad_request, {{"error", "display and max_dim are numbers"}});
+      return;
+    }
+
+    std::string error;
+    auto shot = automation::screenshot(display, max_dim, error);
+    if (!shot) {
+      automation_json(response, SimpleWeb::StatusCode::server_error_service_unavailable, {{"error", error}});
+      return;
+    }
+
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type", "image/png");
+    headers.emplace("X-Umbra-Width", std::to_string(shot->width));
+    headers.emplace("X-Umbra-Height", std::to_string(shot->height));
+    headers.emplace("X-Umbra-Display", std::to_string(shot->display));
+    response->write(SimpleWeb::StatusCode::success_ok, shot->png, headers);
+    response->close_connection_after_response = true;
+  }
+
+  /// POST /actions/automation/input with a JSON action (automation::input).
+  void postAutomationInput(resp_https_t response, req_https_t request) {
+    print_req<SunshineHTTPS>(request);
+    auto verified_client = get_verified_cert(request);
+
+    nlohmann::json body;
+    try {
+      body = nlohmann::json::parse(request->content.string());
+    } catch (const std::exception &) {
+      automation_json(response, SimpleWeb::StatusCode::client_error_bad_request, {{"error", "the body is not JSON"}});
+      return;
+    }
+
+    const auto action = body.value("action", std::string {});
+    const bool keyboard = action == "key" || action == "type";
+    const auto needed = keyboard ? PERM::input_kbd : PERM::input_mouse;
+    if (!has_client_perm(verified_client, needed)) {
+      log_permission_denied("Automation input"sv, keyboard ? "Keyboard input"sv : "Mouse input"sv, verified_client, true);
+      response->write(SimpleWeb::StatusCode::client_error_unauthorized);
+      response->close_connection_after_response = true;
+      return;
+    }
+
+    std::string error;
+    if (!automation::input(body, error)) {
+      automation_json(response, SimpleWeb::StatusCode::client_error_bad_request, {{"error", error}});
+      return;
+    }
+    automation_json(response, SimpleWeb::StatusCode::success_ok, {{"ok", true}});
+  }
+
   void getDisplays(resp_https_t response, req_https_t request) {
     print_req<SunshineHTTPS>(request);
 
@@ -5373,6 +5470,9 @@ namespace nvhttp {
     https_server.resource["^/bitrate$"]["GET"] = setBitrate;
     https_server.resource["^/api/abr/capabilities$"]["GET"] = getAbrCapabilities;
     https_server.resource["^/actions/displays$"]["GET"] = getDisplays;
+    https_server.resource["^/actions/automation/displays$"]["GET"] = getAutomationDisplays;
+    https_server.resource["^/actions/automation/screenshot$"]["GET"] = getAutomationScreenshot;
+    https_server.resource["^/actions/automation/input$"]["POST"] = postAutomationInput;
     https_server.resource["^/actions/displays/restore$"]["POST"] = restoreDisplays;
 
     // Cap how much of a request body will be buffered.
