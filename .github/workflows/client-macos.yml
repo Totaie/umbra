@@ -18,13 +18,22 @@ on:
       - 'packaging/macos-host/**'
   release:
     types: [published]
+  # Also callable from another repository's workflow, which then builds this one's
+  # source at `ref` with its own runners: Totaie/umbra-builds does, for when Actions
+  # won't run here (scripts/publish-mac-builds.sh).
+  workflow_call:
+    inputs:
+      ref:
+        description: Branch or tag of Totaie/umbra to build
+        type: string
+        required: true
   workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: client-macos-${{ github.ref }}
+  group: client-macos-${{ inputs.ref || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -35,6 +44,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          repository: Totaie/umbra
+          ref: ${{ inputs.ref || github.ref }}
           fetch-depth: 0
 
       - name: Fetch submodules
