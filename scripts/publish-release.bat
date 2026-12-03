@@ -321,23 +321,6 @@ if !ERRORLEVEL! NEQ 0 (
 )
 del /q "!NOTES!" 2>nul
 
-rem --- hosts still looking at Totaie/umbra-host ------------------------------
-rem Hosts from before the move check Totaie/umbra-host for updates, so each host
-rem installer goes there too, under the same tag. The host it installs looks here
-rem from then on. Archive that repository once no host needs it, and this stops.
-if not defined HOST_ASSET goto bridge_done
-set BRIDGE_REPO=Totaie/umbra-host
-set BRIDGE_ARCHIVED=
-for /f "usebackq tokens=*" %%a in (`gh repo view !BRIDGE_REPO! --json isArchived --jq .isArchived 2^>nul`) do set BRIDGE_ARCHIVED=%%a
-if not "!BRIDGE_ARCHIVED!"=="false" goto bridge_done
-echo.
-echo Copying the host installer to !BRIDGE_REPO! for hosts that still look there...
-gh release create "!TAG!" "!HOST_ASSET!" --repo !BRIDGE_REPO! --title "Umbra Host !VERSION!" --notes "Umbra Host is now released with Umbra, from https://github.com/Totaie/umbra. This copy is for hosts that still look here for updates; the one it installs looks there." !PRERELEASE_FLAG!
-if !ERRORLEVEL! NEQ 0 (
-    echo   That failed. The release on %REPO% is fine, but hosts older than this
-    echo   one won't be offered it until it is copied there.
-)
-:bridge_done
 
 echo.
 echo Published !TAG!

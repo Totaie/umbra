@@ -37,10 +37,8 @@
 #define HOST_PROBE_TIMEOUT_MS 500
 
 // The host is released with Umbra, from Totaie/umbra, and those releases carry its
-// installer too. Releases from before it moved there are in Totaie/umbra-host, which
-// is only read while Totaie/umbra has no host installer yet.
+// installer too.
 #define HOST_RELEASES_URL "https://api.github.com/repos/Totaie/umbra/releases?per_page=30"
-#define OLD_HOST_RELEASES_URL "https://api.github.com/repos/Totaie/umbra-host/releases?per_page=30"
 
 HostManager::HostManager(QObject* parent)
     : QObject(parent)
@@ -391,11 +389,6 @@ void HostManager::handleHostReleasesReply(QNetworkReply* reply)
     }
 
     if (best.isNull()) {
-        if (reply->url() == QUrl(QStringLiteral(HOST_RELEASES_URL))) {
-            // Nothing released from Totaie/umbra with a host yet: the old feed, then.
-            requestHostReleases(QStringLiteral(OLD_HOST_RELEASES_URL));
-            return;
-        }
         emit hostCheckFailed(tr("No Umbra Host releases were found to compare against."));
         return;
     }

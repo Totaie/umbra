@@ -79,13 +79,8 @@ int RemoteHostUpdater::compareVersions(const QString& a, const QString& b)
 
 void RemoteHostUpdater::refreshLatest()
 {
-    // The host is released with Umbra, from this repository. Hosts from before it moved
-    // here still read Totaie/umbra-host, where every release also gets a copy of the
-    // host installer (scripts\publish-release.bat), so the newest of the two is what a
-    // host can be updated to, whichever it reads.
-    for (const QString& repo : {QStringLiteral("Totaie/umbra"), QStringLiteral("Totaie/umbra-host")}) {
-        refreshLatestFrom(repo);
-    }
+    // The host is released with Umbra, from this repository.
+    refreshLatestFrom(QStringLiteral("Totaie/umbra"));
 }
 
 void RemoteHostUpdater::refreshLatestFrom(const QString& repo)
