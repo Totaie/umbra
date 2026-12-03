@@ -18,7 +18,7 @@ pkgname=umbra
 pkgver=$(tr -d '[:space:]' < "$_root/app/version.txt")
 # Bump this to republish the same Umbra version, which is what a rebuild against
 # a new FFmpeg or libplacebo soname in Arch needs. Reset it to 1 on a new pkgver.
-pkgrel=1
+pkgrel=2
 pkgdesc='Remote desktop and game streaming client for Umbra Host and Sunshine'
 arch=('x86_64')
 url='https://github.com/Totaie/umbra'
@@ -62,7 +62,11 @@ prepare() {
 }
 
 build() {
-    # Out of tree, so no build output lands in the checkout.
+    # Out of tree, so no build output lands in the checkout. Always from scratch:
+    # with a BUILDDIR set in makepkg.conf, $srcdir survives between runs, and make
+    # then kept objects from an older build - the 0.2.35-1 package's binary still
+    # called itself 0.2.33, so its own updater offered 0.2.35 over and over.
+    rm -rf "$srcdir/build"
     mkdir -p "$srcdir/build"
     cd "$srcdir/build"
 
@@ -72,6 +76,17 @@ build() {
 
     qmake6 PREFIX=/usr "$_root/umbra.pro"
     make release
+}
+
+check() {
+    # The binary must report the version the package is named for; the updater
+    # compares the two, and a mismatch makes it offer the same update forever.
+    python3 - "$srcdir/build/app/umbra" "$pkgver" <<'PY'
+import sys
+binary, version = sys.argv[1], sys.argv[2]
+if b"\0" + version.encode() + b"\0" not in open(binary, "rb").read():
+    sys.exit(f"{binary} does not carry version {version}; refusing to package it")
+PY
 }
 
 package() {
