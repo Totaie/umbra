@@ -155,7 +155,12 @@ update() {
   if [ "$(installed_commit)" != "$(head_commit)" ]; then
     say "Building Umbra Host $(version) ($(git -C "$SRC" rev-parse --short HEAD))..."
     : > "$LOG"
-    if ! configure || ! ninja -C "$BUILD" >>"$LOG" 2>&1; then
+    # One compile job per ~2.5 GB of free memory: at a job per core, the bigger files
+    # ran the compiler out of memory and the build was killed.
+    local jobs
+    jobs=$(awk '/MemAvailable/ {j = int($2 / 2600000); print (j < 1 ? 1 : j)}' /proc/meminfo)
+    [ "$jobs" -gt "$(nproc)" ] && jobs=$(nproc)
+    if ! configure || ! ninja -C "$BUILD" -j "$jobs" >>"$LOG" 2>&1; then
       say "The build failed; the host that is installed keeps running. Log: $LOG"
       grep -m5 -E 'error|FAILED' "$LOG" >&2
       return 1
