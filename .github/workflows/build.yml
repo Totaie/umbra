@@ -1,12 +1,12 @@
 name: Build Moonlight Qt
 
+# Upstream Moonlight's all-platform build. It checks out every submodule recursively,
+# which fails on this tree (scripts/fetch-submodules.sh says why), so it only runs by
+# hand: on every push it cost macOS and Windows minutes for runs that could not pass,
+# and heavy Actions use is what gets workflows switched off. The Mac and Arch builds
+# have workflows of their own (client-macos, host-macos, arch-package).
 on:
-  push:
-    branches: [ master, main ]
-  pull_request:
-    branches: [ master, main ]
-  release:
-    types: [ published ]
+  workflow_dispatch:
 
 permissions:
   contents: write
