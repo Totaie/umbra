@@ -2,7 +2,7 @@ name: Umbra Host (macOS)
 
 on:
   push:
-    branches: [macos-host, clipboard-shortcuts]
+    branches: [main]
     paths:
       - 'host/**'
       - 'packaging/macos-host/**'

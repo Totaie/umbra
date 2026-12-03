@@ -4,7 +4,7 @@
 #
 #     git submodule update --init --recursive
 #
-# which fails on this tree: umbra-v2 pins moonlight-common-c at a commit that was
+# which fails on this tree: the tree once pinned moonlight-common-c at a commit that was
 # made in one working copy and never pushed, so there is nowhere to fetch it from.
 # Until the pin names something published, this falls back to the last commit that
 # is, plus the one change the missing commit made (packaging/patches). Once the pin

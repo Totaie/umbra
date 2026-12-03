@@ -8,12 +8,12 @@ about updating again.
 
 ```sh
 sudo pacman -S --needed git base-devel
-git clone --branch umbra-v2 https://github.com/Totaie/umbra.git
+git clone https://github.com/Totaie/umbra.git
 cd umbra/packaging/arch
 makepkg -si
 ```
 
-Swap `umbra-v2` for whichever branch you were asked to test.
+Add `--branch <name>` to try another branch.
 
 `makepkg -si` does all of it: installs the build dependencies through pacman
 (this is where it asks for your password), fetches the submodules, compiles for

@@ -10,7 +10,7 @@ name: Umbra (macOS)
 
 on:
   push:
-    branches: [clipboard-shortcuts]
+    branches: [main]
     paths-ignore:
       - 'host/**'
       - 'packaging/arch/**'

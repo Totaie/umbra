@@ -5,7 +5,7 @@ name: Arch package
 # along with everything else on their system.
 #
 # It runs when the version or the packaging changes. app/version.txt is what the
-# Windows release is cut from, so pushing the version bump to umbra-v2 is what
+# Windows release is cut from, so pushing the version bump to main is what
 # ships that same version to Arch. Any other branch builds the package and keeps
 # it as an artifact without publishing, which is how to try a packaging change.
 #
@@ -145,7 +145,7 @@ jobs:
       run: gh release upload "$TAG" dist/umbra-*.pkg.tar.zst --clobber
 
     - name: Publish to the pacman repository
-      if: github.ref == 'refs/heads/umbra-v2' || github.event_name == 'release'
+      if: github.ref == 'refs/heads/main' || github.event_name == 'release'
       env:
         GH_TOKEN: ${{ github.token }}
         GH_REPO: ${{ github.repository }}
