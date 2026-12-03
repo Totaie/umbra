@@ -689,6 +689,7 @@ namespace stream {
       std::chrono::steady_clock::time_point baseline_reset {};
       int queued_ticks = 0;  ///< Seconds in a row with the RTT well above the baseline
       int clean_ticks = 0;  ///< Seconds in a row with nothing wrong
+      bool last_was_cut = false;
     } abr;
 
 #ifdef _WIN32
@@ -1643,16 +1644,18 @@ namespace stream {
 
     const double loss = d_packets > 0 ? (100.0 * d_lost) / (double) (d_packets + d_lost) : 0.0;
     // Generous on purpose: Wi-Fi at either end swings the RTT by tens of milliseconds
-    // without anything being wrong. Double the baseline, and 50 ms over it, is a queue.
+    // without anything being wrong. Double the baseline, and 50 ms over it, for three
+    // seconds running, is a queue.
     const bool queued = abr.baseline_rtt_ms > 0 && rtt > abr.baseline_rtt_ms * 2 && rtt > abr.baseline_rtt_ms + 50;
     abr.queued_ticks = queued ? abr.queued_ticks + 1 : 0;
     const bool frames_lost = d_rfi > 0 || (d_idr > 0 && d_lost > 0);
 
-    // A change rebuilds the encoder and takes a moment to show in the numbers.
-    const bool settling = now - abr.last_change < 3s;
+    // A change rebuilds the encoder, and a queue takes a while to drain after a cut:
+    // judging too soon cut twice for one congestion, and every change is a hitch.
+    const bool settling = now - abr.last_change < (abr.last_was_cut ? 5s : 3s);
     int target = abr.current_kbps;
 
-    if (loss >= 2.0 || frames_lost || abr.queued_ticks >= 2) {
+    if (loss >= 2.0 || frames_lost || abr.queued_ticks >= 3) {
       abr.clean_ticks = 0;
       if (settling) {
         return;
@@ -1660,8 +1663,9 @@ namespace stream {
       const double factor = (loss >= 10.0 || abr.queued_ticks >= 4) ? 0.6 : loss >= 5.0 ? 0.7 : 0.8;
       target = std::max(floor_kbps, (int) (abr.current_kbps * factor));
     } else if (loss < 0.5 && d_packets > 0) {
+      // Back up in a few large steps rather than many small ones: each is a rebuild.
       if (++abr.clean_ticks >= 15 && abr.current_kbps < abr.ceiling_kbps && !settling) {
-        target = std::min(abr.ceiling_kbps, (int) (abr.current_kbps * 1.15) + 500);
+        target = std::min(abr.ceiling_kbps, (int) (abr.current_kbps * 1.3) + 1000);
         abr.clean_ticks = 0;
       }
     } else {
@@ -1677,6 +1681,7 @@ namespace stream {
                     << std::fixed << std::setprecision(1) << loss << "% lost, "sv << d_rfi + d_idr << " frame(s) lost, RTT "sv
                     << rtt << " ms against "sv << abr.baseline_rtt_ms << " ms, limit "sv << abr.ceiling_kbps << " kbps)"sv;
 
+    abr.last_was_cut = target < abr.current_kbps;
     abr.current_kbps = target;
     abr.last_change = now;
     session->config.monitor.bitrate = target;

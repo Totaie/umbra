@@ -21,7 +21,10 @@
 #include <ifaddrs.h>
 #include <netinet/in.h>
 #include <netinet/udp.h>
+#include <poll.h>
 #include <pwd.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <sys/resource.h>  // For setpriority
 #include <sys/socket.h>
 
@@ -1367,16 +1370,163 @@ namespace platf {
     return std::make_unique<linux_high_precision_timer>();
   }
 
+  namespace {
+    /**
+     * @brief Run a clipboard tool: feed it `input`, collect what it prints, give up after
+     * `timeout`. A clipboard owner that never answers must not hang the request.
+     * @return Its output, or nothing if it couldn't be started, failed or timed out.
+     */
+    std::optional<std::string> run_clipboard_tool(const std::vector<std::string> &argv, const std::string *input, std::chrono::milliseconds timeout, bool capture = true) {
+      int in_pipe[2] = {-1, -1};
+      int out_pipe[2] = {-1, -1};
+      if (pipe2(in_pipe, O_CLOEXEC) != 0) {
+        return std::nullopt;
+      }
+      if (pipe2(out_pipe, O_CLOEXEC) != 0) {
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        return std::nullopt;
+      }
+
+      const pid_t pid = fork();
+      if (pid < 0) {
+        for (int fd : {in_pipe[0], in_pipe[1], out_pipe[0], out_pipe[1]}) {
+          close(fd);
+        }
+        return std::nullopt;
+      }
+      if (pid == 0) {
+        dup2(in_pipe[0], STDIN_FILENO);
+        const int devnull = open("/dev/null", O_WRONLY);
+        // A setter (wl-copy, xclip -i) leaves a copy of itself behind to serve the
+        // selection; it must not hold our pipe open, or reading would never end.
+        dup2(capture ? out_pipe[1] : devnull, STDOUT_FILENO);
+        if (devnull >= 0) {
+          dup2(devnull, STDERR_FILENO);
+        }
+        std::vector<char *> args;
+        for (const auto &a : argv) {
+          args.push_back(const_cast<char *>(a.c_str()));
+        }
+        args.push_back(nullptr);
+        execvp(args[0], args.data());
+        _exit(127);
+      }
+
+      close(in_pipe[0]);
+      close(out_pipe[1]);
+      if (input && !input->empty()) {
+        // Small enough for the pipe in practice; a short write just truncates.
+        [[maybe_unused]] auto written = write(in_pipe[1], input->data(), input->size());
+      }
+      close(in_pipe[1]);
+
+      std::string output;
+      const auto deadline = std::chrono::steady_clock::now() + timeout;
+      fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
+      bool timed_out = false;
+      while (capture) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+        if (left <= 0) {
+          timed_out = true;
+          break;
+        }
+        pollfd pfd {out_pipe[0], POLLIN, 0};
+        if (poll(&pfd, 1, (int) left) <= 0) {
+          continue;
+        }
+        char buf[16384];
+        const auto n = read(out_pipe[0], buf, sizeof(buf));
+        if (n > 0) {
+          output.append(buf, (std::size_t) n);
+          if (output.size() > 16 * 1024 * 1024) {
+            timed_out = true;  // Not text anyone means to paste; stop reading.
+            break;
+          }
+        } else if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
+          break;
+        }
+      }
+      close(out_pipe[0]);
+
+      int status = 0;
+      if (!capture) {
+        // Only the process we started; it exits once its background copy is set up.
+        while (waitpid(pid, &status, WNOHANG) == 0) {
+          if (std::chrono::steady_clock::now() >= deadline) {
+            timed_out = true;
+            break;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (!timed_out) {
+          return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? std::optional<std::string> {std::string {}} : std::nullopt;
+        }
+      }
+      if (timed_out) {
+        kill(pid, SIGKILL);
+      }
+      waitpid(pid, &status, 0);
+      if (timed_out || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return std::nullopt;
+      }
+      return output;
+    }
+
+    bool on_wayland() {
+      return std::getenv("WAYLAND_DISPLAY") != nullptr;
+    }
+  }  // namespace
+
+  /**
+   * @brief The host's clipboard as text.
+   *
+   * On Wayland through wl-paste, which reads it over ext-data-control or
+   * wlr-data-control without needing focus (Plasma and wlroots offer one of those);
+   * on X11 through xclip or xsel.
+   */
   std::string
     get_clipboard() {
-    // Placeholder
-    return "";
+    using namespace std::literals;
+    std::optional<std::string> text;
+    if (on_wayland()) {
+      text = run_clipboard_tool({"wl-paste", "--no-newline", "--type", "text"}, nullptr, 1500ms);
+    } else {
+      text = run_clipboard_tool({"xclip", "-selection", "clipboard", "-o"}, nullptr, 1500ms);
+      if (!text) {
+        text = run_clipboard_tool({"xsel", "--clipboard", "--output"}, nullptr, 1500ms);
+      }
+    }
+    if (!text) {
+      BOOST_LOG(debug) << "Couldn't read the clipboard (is wl-clipboard, or on X11 xclip, installed?)"sv;
+      return {};
+    }
+    return *text;
   }
 
+  /**
+   * @brief Put text on the host's clipboard; the counterpart of get_clipboard().
+   *
+   * wl-copy stays behind in the background to serve the selection until something
+   * else is copied, as a clipboard owner on Wayland has to.
+   */
   bool
     set_clipboard(const std::string &content) {
-    // Placeholder
-    return false;
+    using namespace std::literals;
+    std::optional<std::string> result;
+    if (on_wayland()) {
+      result = run_clipboard_tool({"wl-copy", "--type", "text/plain;charset=utf-8"}, &content, 3000ms, false);
+    } else {
+      result = run_clipboard_tool({"xclip", "-selection", "clipboard", "-i"}, &content, 3000ms, false);
+      if (!result) {
+        result = run_clipboard_tool({"xsel", "--clipboard", "--input"}, &content, 3000ms, false);
+      }
+    }
+    if (!result) {
+      BOOST_LOG(warning) << "Couldn't set the clipboard (is wl-clipboard, or on X11 xclip, installed?)"sv;
+      return false;
+    }
+    return true;
   }
 
   // Files on the clipboard are Windows-only so far.

@@ -4,6 +4,7 @@
  *        No EGL/GL dependency — all GPU work stays in a single Vulkan queue.
  */
 #include <array>
+#include <mutex>
 #include <cstdint>
 #include <drm_fourcc.h>
 #include <sys/stat.h>
@@ -86,7 +87,28 @@ namespace vk {
     return result;
   }
 
+  static int create_vulkan_hwdevice_uncached(AVBufferRef **hw_device_buf);
+
+  /**
+   * @brief The Vulkan device encoders run on, made once and shared.
+   *
+   * Creating it took about a third of a second, and every runtime bitrate change
+   * rebuilds the encoder: with a device of its own each time, each change froze the
+   * picture for half a second. FFmpeg's device locks its own queues, so encoders can
+   * share one.
+   */
   static int create_vulkan_hwdevice(AVBufferRef **hw_device_buf) {
+    static std::mutex mutex;
+    static AVBufferRef *shared = nullptr;
+    std::lock_guard lock(mutex);
+    if (!shared && create_vulkan_hwdevice_uncached(&shared) < 0) {
+      return -1;
+    }
+    *hw_device_buf = av_buffer_ref(shared);
+    return *hw_device_buf ? 0 : -1;
+  }
+
+  static int create_vulkan_hwdevice_uncached(AVBufferRef **hw_device_buf) {
     // Resolve render device path to Vulkan device index
     if (auto render_path = platf::resolve_render_device(); render_path[0] == '/') {
       if (auto idx = find_vulkan_index_for_render_node(render_path.c_str()); !idx.empty() && av_hwdevice_ctx_create(hw_device_buf, AV_HWDEVICE_TYPE_VULKAN, idx.c_str(), nullptr, 0) >= 0) {
