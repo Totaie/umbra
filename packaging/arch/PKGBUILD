@@ -18,7 +18,7 @@ pkgname=umbra
 pkgver=$(tr -d '[:space:]' < "$_root/app/version.txt")
 # Bump this to republish the same Umbra version, which is what a rebuild against
 # a new FFmpeg or libplacebo soname in Arch needs. Reset it to 1 on a new pkgver.
-pkgrel=2
+pkgrel=1
 pkgdesc='Remote desktop and game streaming client for Umbra Host and Sunshine'
 arch=('x86_64')
 url='https://github.com/Totaie/umbra'
