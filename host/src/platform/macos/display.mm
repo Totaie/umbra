@@ -115,6 +115,37 @@ namespace platf {
       return display_id;
     }
 
+    /**
+     * @brief Make ScreenCaptureKit deliver what the encoder will say the stream is: the client's
+     * range and matrix, converted from the display's colour space (Display P3 on most Macs) to
+     * the one the client shows it in.
+     */
+    API_AVAILABLE(macos(14.0))
+    void apply_capture_colorspace(SCCapture *capture, const video::config_t &config) {
+      const auto colorspace {video::colorspace_from_client_config(config, false)};
+      capture.fullRange = colorspace.full_range;
+      switch (colorspace.colorspace) {
+        case video::colorspace_e::rec601:
+          capture.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_601_4;
+          capture.colorSpaceName = kCGColorSpaceSRGB;
+          break;
+        case video::colorspace_e::rec709:
+          capture.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+          capture.colorSpaceName = kCGColorSpaceSRGB;
+          break;
+        case video::colorspace_e::bt2020sdr:
+          capture.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020;
+          capture.colorSpaceName = kCGColorSpaceITUR_2020;
+          break;
+        case video::colorspace_e::bt2020:
+          capture.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020;
+          capture.colorSpaceName = kCGColorSpaceITUR_2100_PQ;
+          break;
+      }
+      BOOST_LOG(info) << "SCCapture colour: matrix "sv << CFStringGetCStringPtr(capture.colorMatrix, kCFStringEncodingUTF8)
+                      << (colorspace.full_range ? ", full range"sv : ", video range"sv);
+    }
+
     OSType videotoolbox_pixel_format(const video::config_t &config) {
       const auto colorspace {video::colorspace_from_client_config(config, false)};
       return colorspace.bit_depth == 10 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
@@ -688,6 +719,7 @@ namespace platf {
         if (display->sc_capture) {
           display->width = display->sc_capture.frameWidth;
           display->height = display->sc_capture.frameHeight;
+          apply_capture_colorspace(display->sc_capture, config);
           display_helpers::init_display_geometry(*display, display_id);
 
           if (hwdevice_type == platf::mem_type_e::videotoolbox) {
@@ -718,6 +750,7 @@ namespace platf {
 
     display->width = display->av_capture.frameWidth;
     display->height = display->av_capture.frameHeight;
+    display->av_capture.fullRange = video::colorspace_from_client_config(config, false).full_range;
     display_helpers::init_display_geometry(*display, display->display_id);
 
     BOOST_LOG(info) << "Capturing with AVFoundation"sv;

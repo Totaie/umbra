@@ -20,6 +20,7 @@ static const int kMaxDisplays = 32;
 @property (nonatomic, assign) CGDirectDisplayID displayID;
 @property (nonatomic, assign) CMTime minFrameDuration;
 @property (nonatomic, assign) OSType pixelFormat;
+@property (nonatomic, assign) BOOL fullRange;  ///< YCbCr output in full range (the client asked for it)
 @property (nonatomic, assign) int frameWidth;
 @property (nonatomic, assign) int frameHeight;
 

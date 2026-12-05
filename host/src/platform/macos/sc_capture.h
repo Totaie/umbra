@@ -50,6 +50,28 @@ API_AVAILABLE(macos(14.0))
  * @brief Output frame height property.
  */
 @property (nonatomic, assign) int frameHeight;
+/**
+ * @brief The display's own size in pixels, taken when this was created. When the output
+ * size has another shape, the picture is fitted into it, centred, with black bars.
+ */
+@property (nonatomic, assign) int nativeWidth;
+/**
+ * @brief The display's own height in pixels.
+ */
+@property (nonatomic, assign) int nativeHeight;
+/**
+ * @brief Whether YCbCr output is full range (the client asked for it). The pixel format may
+ * name either range; capture uses the matching full or video range variant.
+ */
+@property (nonatomic, assign) BOOL fullRange;
+/**
+ * @brief YCbCr matrix for YCbCr output (kCVImageBufferYCbCrMatrix_*), or NULL for the default.
+ */
+@property (nonatomic, assign) CFStringRef colorMatrix;
+/**
+ * @brief Color space the output is converted to (kCGColorSpace*), or NULL for the display's.
+ */
+@property (nonatomic, assign) CFStringRef colorSpaceName;
 
 /**
  * @brief Content filter selecting the captured display.

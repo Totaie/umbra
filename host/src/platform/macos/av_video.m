@@ -86,12 +86,26 @@
   self.frameHeight = frameHeight;
 }
 
+// The range the encoder tags the stream with; the pixel format may name either.
+- (OSType)outputPixelFormat {
+  switch (self.pixelFormat) {
+    case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
+    case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+      return self.fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
+    case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
+      return self.fullRange ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+    default:
+      return self.pixelFormat;
+  }
+}
+
 - (dispatch_semaphore_t)capture:(FrameCallbackBlock)frameCallback {
   @synchronized(self) {
     AVCaptureVideoDataOutput *videoOutput = [[AVCaptureVideoDataOutput alloc] init];
 
     [videoOutput setVideoSettings:@{
-      (NSString *) kCVPixelBufferPixelFormatTypeKey: [NSNumber numberWithUnsignedInt:self.pixelFormat],
+      (NSString *) kCVPixelBufferPixelFormatTypeKey: [NSNumber numberWithUnsignedInt:[self outputPixelFormat]],
       (NSString *) kCVPixelBufferWidthKey: [NSNumber numberWithInt:self.frameWidth],
       (NSString *) kCVPixelBufferHeightKey: [NSNumber numberWithInt:self.frameHeight],
       (NSString *) AVVideoScalingModeKey: AVVideoScalingModeResizeAspect,

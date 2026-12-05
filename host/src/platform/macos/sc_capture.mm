@@ -39,6 +39,22 @@ static SCShareableContent *copyShareableContent(void) {
   return shareableContent;
 }
 
+/**
+ * @brief The full or video range variant of a YCbCr pixel format; other formats unchanged.
+ */
+static OSType withRange(OSType format, BOOL fullRange) {
+  switch (format) {
+    case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
+    case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+      return fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
+    case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
+      return fullRange ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+    default:
+      return format;
+  }
+}
+
 static BOOL isUsableImageSampleBuffer(CMSampleBufferRef sampleBuffer) {
   return sampleBuffer && CMSampleBufferIsValid(sampleBuffer) && CMSampleBufferGetImageBuffer(sampleBuffer);
 }
@@ -101,6 +117,8 @@ API_AVAILABLE(macos(14.0))
       self.frameWidth = (int) CGDisplayPixelsWide(displayID);
       self.frameHeight = (int) CGDisplayPixelsHigh(displayID);
     }
+    self.nativeWidth = self.frameWidth;
+    self.nativeHeight = self.frameHeight;
 
     SCShareableContent *content = copyShareableContent();
     if (!content) {
@@ -262,10 +280,31 @@ API_AVAILABLE(macos(14.0))
     SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
     config.width = self.frameWidth;
     config.height = self.frameHeight;
+    // The encoder tags the stream with the client's range; the pixels have to be in it too,
+    // or a full-range client shows limited-range video washed out (grey blacks, weak colour).
+    self.pixelFormat = withRange(self.pixelFormat, self.fullRange);
     config.pixelFormat = self.pixelFormat;
+    if (self.colorMatrix) {
+      config.colorMatrix = self.colorMatrix;
+    }
+    // A Mac's display is usually Display P3. Without this the pixels stay in P3 and the client,
+    // which shows them as Rec. 709/sRGB, draws every colour less saturated than it is.
+    if (self.colorSpaceName) {
+      config.colorSpaceName = self.colorSpaceName;
+    }
     config.showsCursor = YES;
     config.captureResolution = SCCaptureResolutionBest;
     config.preservesAspectRatio = YES;
+    // Fit the display into the output with its own shape, centred, as the input mapping
+    // (video::make_port) assumes. Without a destination rect a 16:10 Mac screen streamed at
+    // 16:9 comes out stretched.
+    if (self.nativeWidth > 0 && self.nativeHeight > 0 && self.frameWidth > 0 && self.frameHeight > 0) {
+      const double scale = MIN((double) self.frameWidth / self.nativeWidth, (double) self.frameHeight / self.nativeHeight);
+      const double w = MIN((double) self.frameWidth, round(self.nativeWidth * scale / 2) * 2);
+      const double h = MIN((double) self.frameHeight, round(self.nativeHeight * scale / 2) * 2);
+      config.destinationRect = CGRectMake(floor((self.frameWidth - w) / 4) * 2, floor((self.frameHeight - h) / 4) * 2, w, h);
+      config.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+    }
     // Slightly below the target interval: an interval of exactly 1/fps beats against
     // WindowServer's delivery clock and suppresses frames that arrive marginally early.
     const int fps = MAX(self.frameRate, 1);
@@ -288,10 +327,10 @@ API_AVAILABLE(macos(14.0))
   // 10-bit sessions request the undocumented (but in practice accepted) x420. If the
   // runtime rejects it, retry with 8-bit 420v: VideoToolbox accepts 8-bit input into a
   // Main10 encode session, so the negotiated stream survives with 8-bit-sourced content.
-  if (!stream && self.pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) {
+  if (!stream && (self.pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || self.pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)) {
     BOOST_LOG(warning) << "SCCapture 10-bit capture format was rejected, falling back to 8-bit capture"sv;
     @synchronized(self) {
-      self.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+      self.pixelFormat = withRange(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, self.fullRange);
       self.streamConfiguration.pixelFormat = self.pixelFormat;
     }
     stream = [self startConfiguredStream];
@@ -307,7 +346,8 @@ API_AVAILABLE(macos(14.0))
   self.stream = stream;
   [stream release];
 
-  BOOST_LOG(info) << "SCCapture stream configured: "sv << self.frameWidth << 'x' << self.frameHeight << " @ "sv << self.frameRate << " fps"sv;
+  BOOST_LOG(info) << "SCCapture stream configured: "sv << self.frameWidth << 'x' << self.frameHeight << " @ "sv << self.frameRate
+                  << " fps from "sv << self.nativeWidth << 'x' << self.nativeHeight << ", "sv << (self.fullRange ? "full"sv : "video"sv) << " range"sv;
 
   return capture_signal;
 }
