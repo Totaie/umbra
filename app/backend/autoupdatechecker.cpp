@@ -412,12 +412,17 @@ void AutoUpdateChecker::runVerifiedPackage()
 #elif defined(Q_OS_LINUX)
     // pacman installs it, as root, after one password prompt from the desktop's own
     // polkit agent. Nothing else needs privileges, and nothing asks twice.
+    // umbra-<pkgver>-<pkgrel>-<arch>.pkg.tar.zst: what `pacman -Q umbra` must say afterwards.
+    static const QRegularExpression packageName(QStringLiteral("^umbra-(.+-[^-]+)-[^-]+\\.pkg\\.tar\\.zst$"));
+    const QString expectedPackage = packageName.match(QFileInfo(m_SetupPath).fileName()).captured(1);
+
     auto* pacman = new QProcess(this);
     pacman->setProcessChannelMode(QProcess::MergedChannels);
-    connect(pacman, &QProcess::finished, this, [this, pacman](int exitCode, QProcess::ExitStatus status) {
+    connect(pacman, &QProcess::finished, this, [this, pacman, expectedPackage](int exitCode, QProcess::ExitStatus status) {
         pacman->deleteLater();
         const QString output = QString::fromLocal8Bit(pacman->readAll()).trimmed();
         QFile::remove(m_SetupPath);
+        qInfo().noquote() << "pacman -U exited" << exitCode << "\n" << output;
 
         if (status != QProcess::NormalExit || exitCode != 0) {
             // pkexec: 126 is a dismissed or failed password prompt, 127 not authorised.
@@ -431,15 +436,32 @@ void AutoUpdateChecker::runVerifiedPackage()
             return;
         }
 
+        // Restart only into the version just installed. pacman can succeed without
+        // installing it (it once skipped a package it thought it had); restarting then
+        // looked like an update that did nothing, and offered it again.
+        QProcess query;
+        query.start(QStringLiteral("/usr/bin/pacman"), {QStringLiteral("-Q"), QStringLiteral("umbra")});
+        query.waitForFinished(5000);
+        const QString installed = QString::fromLocal8Bit(query.readAllStandardOutput()).trimmed().section(QLatin1Char(' '), 1);
+        if (!expectedPackage.isEmpty() && installed != expectedPackage) {
+            const QString lastLine = output.section(QLatin1Char('\n'), -1);
+            emit onPortableUpdateFailed(tr("pacman finished, but Umbra %1 is still installed instead of %2. pacman said: %3")
+                                        .arg(installed.isEmpty() ? tr("(unknown)") : installed, expectedPackage,
+                                             lastLine.isEmpty() ? tr("nothing") : lastLine));
+            return;
+        }
+
         emit onPortableUpdateStatusChanged(tr("Updated. Restarting Umbra..."));
-        QProcess::startDetached(QCoreApplication::applicationFilePath(), {});
+        // /usr/bin/umbra, not applicationFilePath(): pacman just replaced the file this
+        // process runs from, and /proc/self/exe now names a deleted one.
+        QProcess::startDetached(QStringLiteral("/usr/bin/umbra"), {});
         QTimer::singleShot(500, qApp, &QCoreApplication::quit);
     });
 
     emit onPortableUpdateStatusChanged(tr("Installing the update. Enter your password if asked."));
     pacman->start(QStringLiteral("pkexec"),
                   {QStringLiteral("/usr/bin/pacman"), QStringLiteral("-U"), QStringLiteral("--noconfirm"),
-                   QStringLiteral("--needed"), m_SetupPath});
+                   m_SetupPath});
 #else
     emit onPortableUpdateFailed(tr("In-app update is not supported for this installation."));
 #endif
