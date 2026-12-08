@@ -44,10 +44,24 @@ version() { tr -d '[:space:]' < "$SRC/app/version.txt"; }
 
 # The build the service is running right now, as the directory it was started from.
 running_build() {
-  local pid
+  local pid exe started switched
   pid=$(systemctl --user show -p MainPID --value "$UNIT" 2>/dev/null)
   [ -n "$pid" ] && [ "$pid" != 0 ] || return 1
-  readlink -f "/proc/$pid/exe" 2>/dev/null | sed 's|/bin/[^/]*$||'
+  exe=$(readlink -f "/proc/$pid/exe" 2>/dev/null)
+  if [ -n "$exe" ]; then
+    echo "${exe%/bin/*}"
+    return 0
+  fi
+  # The host has file capabilities, which makes it undumpable, and its /proc/<pid>/exe
+  # can't be read. Started after the symlink last switched, it runs the current build;
+  # before, the one the switch replaced.
+  started=$(date -d "$(systemctl --user show -p ExecMainStartTimestamp --value "$UNIT")" +%s 2>/dev/null) || return 1
+  switched=$(stat -c %Y "$PREFIX" 2>/dev/null) || return 1
+  if [ "$started" -ge "$switched" ]; then
+    readlink -f "$PREFIX"
+  else
+    cat "$STATE/previous-build" 2>/dev/null || echo "(an earlier build)"
+  fi
 }
 
 # Nobody streaming: the host says SUNSHINE_SERVER_FREE on its own HTTP port.
@@ -224,10 +238,16 @@ restart_if_idle() {
     started=$(date '+%Y-%m-%d %H:%M:%S')
     systemctl --user restart "$UNIT"
     if ! came_up_healthy "$started"; then
-      say "The new build didn't come up working; going back to $(basename "$running")."
-      journalctl --user -u "$UNIT" --since "-2min" -o cat 2>/dev/null | grep -E 'Error|Fatal' | tail -5 >&2
+      local previous
+      previous=$(cat "$STATE/previous-build" 2>/dev/null)
       head_commit > "$STATE/bad-commit"
-      ln -sfn "$running" "$PREFIX.new" && mv -T "$PREFIX.new" "$PREFIX"
+      journalctl --user -u "$UNIT" --since "$started" -o cat 2>/dev/null | grep -E 'Error|Fatal' | tail -5 >&2
+      if [ -z "$previous" ] || [ ! -x "$previous/bin/sunshine" ] || [ "$previous" = "$current" ]; then
+        say "The new build didn't come up working, and there is no earlier build to go back to."
+        return 1
+      fi
+      say "The new build didn't come up working; going back to $(basename "$previous")."
+      ln -sfn "$previous" "$PREFIX.new" && mv -T "$PREFIX.new" "$PREFIX"
       cat "$STATE/running-commit" 2>/dev/null > "$STATE/commit"
       systemctl --user restart "$UNIT"
       return 1
@@ -262,6 +282,7 @@ update() {
       grep -m5 -E 'error|FAILED' "$LOG" >&2
       return 1
     fi
+    readlink -f "$PREFIX" > "$STATE/previous-build"
     install_build || { say "Installing the build failed. Log: $LOG"; return 1; }
     prune
   fi
