@@ -16,12 +16,17 @@
 #include <future>
 #include <limits>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <queue>
 #include <system_error>
 #include <thread>
 #include <type_traits>
+
+#ifndef _WIN32
+  #include <fcntl.h>
+#endif
 
 // lib includes
 #include <boost/algorithm/string/predicate.hpp>
@@ -690,6 +695,7 @@ namespace stream {
       int queued_ticks = 0;  ///< Seconds in a row with the RTT well above the baseline
       int clean_ticks = 0;  ///< Seconds in a row with nothing wrong
       bool last_was_cut = false;
+      std::chrono::steady_clock::time_point remembered_at {};  ///< When current_kbps was last remembered
     } abr;
 
 #ifdef _WIN32
@@ -1576,6 +1582,34 @@ namespace stream {
   platf::cursor_shape_t last_cursor;
   std::uint32_t last_cursor_serial = 0;
 
+  namespace {
+    /// Whether a client address is beyond this LAN: the internet, or Tailscale (100.64.0.0/10),
+    /// which can be anywhere.
+    bool is_remote_address(const std::string &address) {
+      boost::system::error_code ec;
+      auto ip = boost::asio::ip::make_address(address, ec);
+      if (ec) {
+        return false;
+      }
+      if (ip.is_v6() && ip.to_v6().is_v4_mapped()) {
+        ip = boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, ip.to_v6());
+      }
+      if (ip.is_v4() && (ip.to_v4().to_uint() & 0xFFC00000u) == 0x64400000u) {
+        return true;
+      }
+      return net::from_address(ip.to_string()) == net::WAN;
+    }
+
+    /// The bitrate each client last streamed at steadily, by device: where its next remote
+    /// session starts, rather than at the full rate it asks for. A link that carries 12 Mbps
+    /// handed 90 at the start loses most of every frame for the half minute it takes to back
+    /// off, and every step down sends a keyframe into the same queue.
+    std::mutex steady_bitrate_lock;
+    std::map<std::string, int> steady_bitrate_kbps;
+
+    constexpr int remote_start_kbps = 15000;
+  }  // namespace
+
   /**
    * @brief Fit a session's bitrate to what its connection actually carries.
    *
@@ -1612,7 +1646,13 @@ namespace stream {
     const std::uint32_t rtt = session->control.peer->roundTripTime;
 
     if (first || abr.ceiling_kbps <= 0) {
-      abr.ceiling_kbps = abr.current_kbps = session->config.monitor.bitrate;
+      // The ceiling is what the client asked for; start() may already have set it and
+      // started lower (a remote client's slow start).
+      if (abr.ceiling_kbps <= 0) {
+        abr.ceiling_kbps = session->config.monitor.bitrate;
+      }
+      abr.current_kbps = session->config.monitor.bitrate;
+      abr.remembered_at = now;
       abr.packets_seen = packets;
       abr.lost_seen = lost;
       abr.idr_seen = idr;
@@ -1670,6 +1710,13 @@ namespace stream {
       }
     } else {
       abr.clean_ticks = 0;
+    }
+
+    // Thirty seconds at one rate with nothing cut is a rate this client's link carries.
+    if (now - abr.last_change >= 30s && now - abr.remembered_at >= 30s && !session->device_uuid.empty()) {
+      std::lock_guard lg {steady_bitrate_lock};
+      steady_bitrate_kbps[session->device_uuid] = abr.current_kbps;
+      abr.remembered_at = now;
     }
 
     target = std::min(abr.ceiling_kbps, (target / 500) * 500);
@@ -2534,24 +2581,19 @@ namespace stream {
         } else {
           if (session->remote_peer < 0) {
             const auto address = session->video.peer.address().to_string();
-            const auto net = net::from_address(address);
-            bool tailscale = false;
-            if (const auto ip = boost::asio::ip::make_address(address); ip.is_v4()) {
-              tailscale = (ip.to_v4().to_uint() & 0xFFC00000u) == 0x64400000u;  // 100.64.0.0/10
-            } else if (ip.is_v6() && ip.to_v6().is_v4_mapped()) {
-              tailscale = (boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, ip.to_v6()).to_uint() & 0xFFC00000u) == 0x64400000u;
-            }
-            session->remote_peer = (net == net::WAN || tailscale) ? 1 : 0;
-            BOOST_LOG(info) << "Video to "sv << address << (session->remote_peer ? " is remote: sending each frame at 3x the stream's bitrate"sv : " is on the LAN: sending at up to 800 Mbps"sv);
+            session->remote_peer = is_remote_address(address) ? 1 : 0;
+            BOOST_LOG(info) << "Video to "sv << address << (session->remote_peer ? " is remote: sending each frame at 2x the stream's bitrate"sv : " is on the LAN: sending at up to 800 Mbps"sv);
           }
 
           if (session->remote_peer == 1) {
-            // Over the internet the slowest hop is an uplink of tens of megabits, and a
-            // frame thrown at it at 800 Mbps queues in front of it (lag) or overflows it
-            // (loss, a broken picture). Three times the stream's own rate still gets a
-            // frame out in a few milliseconds, and keeps a keyframe from arriving as one
-            // burst. Re-read per frame, so it follows adaptive bitrate changes.
-            pacing_bps = std::max<size_t>((size_t) session->config.monitor.bitrate * 1000ull * 3, 20'000'000ull);
+            // Over the internet the slowest hop is an uplink of tens of megabits or less,
+            // and a frame thrown at it faster than it drains queues in front of it (lag) or
+            // overflows it (loss, a broken picture). Twice the stream's own rate still gets
+            // a frame out in half a frame interval. There is no fixed floor: the 20 Mbps one
+            // this had sent every keyframe faster than a 12 Mbps uplink takes, so a shaper
+            // dropped part of each, the client asked for another, and loss never cleared.
+            // Re-read per frame, so it follows adaptive bitrate changes.
+            pacing_bps = std::max<size_t>((size_t) session->config.monitor.bitrate * 1000ull * 2, 4'000'000ull);
           } else {
             pacing_bps = (size_t) (std::giga::num * 80 / 100);  // 80% of 1 Gbps
           }
@@ -2944,6 +2986,16 @@ namespace stream {
 
       return -1;
     }
+
+#ifndef _WIN32
+    // Not inherited by anything the host runs (clipboard tools, app commands): a child that
+    // outlives the session would keep these ports, and no later session could bind them.
+    for (const int fd : {(int) ctx.video_sock.native_handle(), (int) ctx.audio_sock.native_handle(), (int) ctx.control_server._host->socket}) {
+      if (fd >= 0) {
+        fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC);
+      }
+    }
+#endif
 
     ctx.message_queue_queue = std::make_shared<message_queue_queue_t::element_type>(30);
 
@@ -3550,6 +3602,25 @@ namespace stream {
       {
         auto lg = session.broadcast_ref->control_server._sessions.lock();
         session.broadcast_ref->control_server._sessions->push_back(&session);
+      }
+
+      // A remote client starts where its link last carried the stream steadily, or at
+      // remote_start_kbps the first time, and adaptive bitrate works up from there to what
+      // it asked for, which stays the ceiling.
+      session.abr.ceiling_kbps = session.config.monitor.bitrate;
+      if (config::video.adaptive_bitrate && is_remote_address(addr_string)) {
+        int start_kbps = remote_start_kbps;
+        {
+          std::lock_guard lg {steady_bitrate_lock};
+          if (auto it = steady_bitrate_kbps.find(session.device_uuid); it != steady_bitrate_kbps.end()) {
+            start_kbps = it->second;
+          }
+        }
+        if (start_kbps > 0 && start_kbps < session.config.monitor.bitrate) {
+          BOOST_LOG(info) << "Adaptive bitrate: remote client starts at "sv << start_kbps << " kbps, rising to at most "sv
+                          << session.config.monitor.bitrate << " kbps"sv;
+          session.config.monitor.bitrate = start_kbps;
+        }
       }
 
       auto addr = boost::asio::ip::make_address(addr_string);

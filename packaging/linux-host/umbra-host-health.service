@@ -1,0 +1,10 @@
+[Unit]
+Description=Umbra Host - restart the host if it is up but broken
+# linux-host-update.sh health restarts the host when it stops answering, can't capture or
+# encode although the desktop is up, or keeps the stream's ports with nobody streaming:
+# each of those once left it refusing every connection until someone restarted it.
+After=umbra-host.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/src/umbra-linux/scripts/linux-host-update.sh health

@@ -11,7 +11,12 @@
 #   update   pull the branch (fast-forward only), build, install, and restart the host
 #            if nobody is streaming from it; otherwise the restart waits for auto
 #   auto     what the timer runs: update, quietly, and finish a restart left waiting
+#   health   what umbra-host-health.timer runs: restart a host that is up but broken
 #   status   the installed build and whether the running host is that build
+#
+# A new build has to prove itself: after the restart onto it, the host must answer and
+# have a working encoder within a minute, or the previous build is put back and that
+# commit is skipped until another one lands.
 #
 # Each build is installed into a directory of its own under
 # ~/.local/opt/umbra-host-builds and ~/.local/opt/umbra-host is a symlink to the
@@ -50,6 +55,84 @@ host_idle() {
   local info
   info=$(curl -s -m 3 http://127.0.0.1:47989/serverinfo 2>/dev/null) || return 0   # not answering: restarting can only help
   ! grep -q 'SUNSHINE_SERVER_BUSY' <<<"$info"
+}
+
+serverinfo() { curl -s -m 3 http://127.0.0.1:47989/serverinfo 2>/dev/null; }
+
+# Is there a desktop for the host to capture? The same test the unit waits on.
+desktop_up() {
+  local env wd
+  env=$(systemctl --user show-environment 2>/dev/null)
+  wd=$(sed -n 's/^WAYLAND_DISPLAY=//p' <<<"$env")
+  if [ -n "$wd" ]; then
+    [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/$wd" ] || return 1
+  else
+    grep -q '^DISPLAY=' <<<"$env" || return 1
+  fi
+  case "$(sed -n 's/^XDG_CURRENT_DESKTOP=//p' <<<"$env")" in
+    *KDE*) busctl --user status org.kde.KWin >/dev/null 2>&1 ;;
+  esac
+}
+
+# What is wrong with the running host, if anything; nothing printed means healthy.
+# Each problem here once left the host refusing every connection until restarted.
+problems() {
+  local info
+  systemctl --user is-active --quiet "$UNIT" || return 0   # stopped or still waiting for the desktop
+  info=$(serverinfo) || { echo "not answering"; return; }
+  grep -q '<state>' <<<"$info" || { echo "not answering"; return; }
+  if desktop_up && grep -q '<MaxLumaPixelsHEVC>0<' <<<"$info" &&
+     journalctl --user -u "$UNIT" --since "-5min" -o cat 2>/dev/null | grep -q 'Unable to find display or encoder'; then
+    echo "no working capture or encoder although the desktop is up"
+  fi
+  # With nobody streaming the stream's ports are closed. Held open, they belong to a
+  # session that never finished, or a child process that inherited them, and no new
+  # session can bind them ("Couldn't bind Control server").
+  if grep -q 'SUNSHINE_SERVER_FREE' <<<"$info" && ss -uan 2>/dev/null | grep -qE ':(47998|47999|48000)[[:space:]]'; then
+    echo "stream ports held with nobody streaming"
+  fi
+}
+
+# Wait for a freshly started host to come up healthy: answering, and, when there is a
+# desktop to capture, not failing to find a display or encoder. ($1: when it was started,
+# for the journal.) A GPU without HEVC reports none either, so the host's own error is
+# what counts, not the missing codec.
+came_up_healthy() {
+  local since=$1 i info answered=0
+  for i in $(seq 1 30); do
+    sleep 2
+    systemctl --user is-active --quiet "$UNIT" || continue
+    info=$(serverinfo) || continue
+    grep -q '<state>' <<<"$info" || continue
+    answered=1
+    desktop_up || return 0
+    grep -q '<MaxLumaPixelsHEVC>0<' <<<"$info" || return 0
+    if [ "$i" -ge 10 ] && journalctl --user -u "$UNIT" --since "$since" -o cat 2>/dev/null | grep -q 'Unable to find display or encoder'; then
+      return 1
+    fi
+  done
+  [ "$answered" = 1 ]
+}
+
+health() {
+  local found strikes last now
+  found=$(problems)
+  if [ -z "$found" ]; then
+    rm -f "$STATE/health-strikes"
+    return 0
+  fi
+  # Twice in a row (the timer runs every two minutes), so a session that is just starting
+  # or ending, or a host mid-restart, is never taken for a broken one.
+  strikes=$(( $(cat "$STATE/health-strikes" 2>/dev/null || echo 0) + 1 ))
+  echo "$strikes" > "$STATE/health-strikes"
+  [ "$strikes" -ge 2 ] || return 0
+  # At most one repair every ten minutes: if restarting doesn't fix it, a loop won't.
+  now=$(date +%s); last=$(cat "$STATE/health-restarted" 2>/dev/null || echo 0)
+  [ $((now - last)) -ge 600 ] || return 0
+  echo "Umbra Host is unhealthy ($found); restarting it." >&2
+  echo "$now" > "$STATE/health-restarted"
+  rm -f "$STATE/health-strikes"
+  systemctl --user restart "$UNIT"
 }
 
 reasons() {
@@ -137,7 +220,19 @@ restart_if_idle() {
   [ "$running" = "$current" ] && return 0
   if host_idle; then
     say "Restarting Umbra Host on the new build."
+    local started
+    started=$(date '+%Y-%m-%d %H:%M:%S')
     systemctl --user restart "$UNIT"
+    if ! came_up_healthy "$started"; then
+      say "The new build didn't come up working; going back to $(basename "$running")."
+      journalctl --user -u "$UNIT" --since "-2min" -o cat 2>/dev/null | grep -E 'Error|Fatal' | tail -5 >&2
+      head_commit > "$STATE/bad-commit"
+      ln -sfn "$running" "$PREFIX.new" && mv -T "$PREFIX.new" "$PREFIX"
+      cat "$STATE/running-commit" 2>/dev/null > "$STATE/commit"
+      systemctl --user restart "$UNIT"
+      return 1
+    fi
+    head_commit > "$STATE/running-commit"
   else
     say "Someone is streaming from this host; it restarts on the new build once they are done."
     return 2
@@ -152,7 +247,9 @@ update() {
     fi
   fi
 
-  if [ "$(installed_commit)" != "$(head_commit)" ]; then
+  if [ "$(cat "$STATE/bad-commit" 2>/dev/null)" = "$(head_commit)" ]; then
+    say "$(git -C "$SRC" rev-parse --short HEAD) didn't work when it was last installed; waiting for a newer commit."
+  elif [ "$(installed_commit)" != "$(head_commit)" ]; then
     say "Building Umbra Host $(version) ($(git -C "$SRC" rev-parse --short HEAD))..."
     : > "$LOG"
     # One compile job per ~2.5 GB of free memory: at a job per core, the bigger files
@@ -184,6 +281,7 @@ case "${1:-status}" in
   check)  check ;;
   update) update ;;
   auto)   QUIET=1 update; exit 0 ;;   # a busy host isn't a failure; the next run restarts it
+  health) health ;;
   status) status ;;
   *)      sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
