@@ -1388,6 +1388,13 @@ namespace platf {
         return std::nullopt;
       }
 
+      // Built before fork: the child of a threaded process should only exec.
+      std::vector<char *> args;
+      for (const auto &a : argv) {
+        args.push_back(const_cast<char *>(a.c_str()));
+      }
+      args.push_back(nullptr);
+
       const pid_t pid = fork();
       if (pid < 0) {
         for (int fd : {in_pipe[0], in_pipe[1], out_pipe[0], out_pipe[1]}) {
@@ -1404,11 +1411,15 @@ namespace platf {
         if (devnull >= 0) {
           dup2(devnull, STDERR_FILENO);
         }
-        std::vector<char *> args;
-        for (const auto &a : argv) {
-          args.push_back(const_cast<char *>(a.c_str()));
+        // Nothing else of ours may outlive this in the tool. The host's sockets aren't
+        // close-on-exec, and wl-copy stays running to serve the clipboard: it kept the
+        // stream ports (47998-48000) bound after the session ended, so every later
+        // session failed with "Couldn't bind Control server".
+        if (close_range(3, ~0U, 0) != 0) {
+          for (int fd = 3; fd < 65536; ++fd) {
+            close(fd);
+          }
         }
-        args.push_back(nullptr);
         execvp(args[0], args.data());
         _exit(127);
       }
