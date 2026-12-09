@@ -27,6 +27,8 @@ BUNDLE_ID="dev.totaie.umbra.host"
 APP_DEST="/Applications/Umbra Host.app"
 EXE="$APP_DEST/Contents/MacOS/UmbraHost"
 PLIST="/Library/LaunchDaemons/$LABEL.plist"
+AGENT_LABEL="dev.totaie.umbra.host.loginwindow"
+AGENT_PLIST="/Library/LaunchAgents/$AGENT_LABEL.plist"
 DATA="/Library/Application Support/Umbra Host"
 LOGS="/Library/Logs/Umbra Host"
 SIGNING="$DATA/signing"
@@ -72,6 +74,11 @@ if launchctl print "system/$LABEL" >/dev/null 2>&1; then
     launchctl print "system/$LABEL" >/dev/null 2>&1 || break
     sleep 0.2
   done
+fi
+# The login window's agent restarts the host as soon as it exits; unload it while the app changes.
+if [[ "$(stat -f %Su /dev/console)" == root && -f "$AGENT_PLIST" ]]; then
+  lw="$(pgrep -x -U 0 loginwindow | tail -1)"
+  [[ -n "$lw" ]] && launchctl bsexec "$lw" launchctl unload -S LoginWindow "$AGENT_PLIST" 2>/dev/null || true
 fi
 pkill -x UmbraHost 2>/dev/null || true
 
@@ -183,6 +190,21 @@ say "Installing the LaunchDaemon"
 install -m 644 -o root -g wheel "$here/$LABEL.plist" "$PLIST"
 launchctl enable "system/$LABEL"
 launchctl bootstrap system "$PLIST"
+
+# The login window's own agent: macOS starts it in each new login window session. When the login
+# window is on the screen right now, load it into that session too, rather than wait for the next.
+if [[ -f "$here/$AGENT_LABEL.plist" ]]; then
+  say "Installing the login window agent"
+  install -m 644 -o root -g wheel "$here/$AGENT_LABEL.plist" "$AGENT_PLIST"
+  if [[ "$(stat -f %Su /dev/console)" == root ]]; then
+    lw="$(pgrep -x -U 0 loginwindow | tail -1)"
+    if [[ -n "$lw" ]]; then
+      launchctl bsexec "$lw" launchctl unload -S LoginWindow "$AGENT_PLIST" 2>/dev/null || true
+      launchctl bsexec "$lw" launchctl load -S LoginWindow "$AGENT_PLIST" 2>/dev/null ||
+        warn "the login window agent starts at the next login window"
+    fi
+  fi
+fi
 
 # --- Updates ----------------------------------------------------------------------------------
 # What is installed, for update.sh to compare releases against.

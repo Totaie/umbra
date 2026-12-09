@@ -144,7 +144,7 @@ jobs:
           mkdir -p "$out"
           ditto host/stage/UmbraHost.app "$out/UmbraHost.app"
           cp packaging/macos-host/install.sh packaging/macos-host/uninstall.sh packaging/macos-host/update.sh \
-             packaging/macos-host/dev.totaie.umbra.host.plist packaging/macos-host/dev.totaie.umbra.host-update.plist \
+             packaging/macos-host/dev.totaie.umbra.host.plist packaging/macos-host/dev.totaie.umbra.host-update.plist packaging/macos-host/dev.totaie.umbra.host.loginwindow.plist \
              packaging/macos-host/README.md "$out/"
           echo "$version ($commit)" > "$out/VERSION"
           mkdir -p dist

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Umbra Host at the login window. macOS starts this LaunchAgent inside every login window session
+  (after a logout, at "Switch User", and before anyone has logged in since boot). It keeps a host
+  running there while that login window is on the screen; the LaunchDaemon looks after users'
+  desktops. A process the daemon put into the login window from outside had no window server
+  session, so it could neither show the screen nor send input. Installed by install.sh.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.totaie.umbra.host.loginwindow</string>
+  <key>LimitLoadToSessionType</key>
+  <string>LoginWindow</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Applications/Umbra Host.app/Contents/MacOS/UmbraHost</string>
+    <string>--macos-loginwindow-agent</string>
+  </array>
+  <key>AssociatedBundleIdentifiers</key>
+  <string>dev.totaie.umbra.host</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>StandardOutPath</key>
+  <string>/Library/Logs/Umbra Host/supervisor.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Library/Logs/Umbra Host/supervisor.log</string>
+</dict>
+</plist>

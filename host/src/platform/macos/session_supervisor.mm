@@ -7,9 +7,11 @@
  * check besides), and keeps exactly one worker, this same executable without the supervisor flag,
  * running inside the session on the console:
  *
- *  - at the login window, through `launchctl bsexec <pid of that session's loginwindow>`, which
- *    puts the worker in the login window's bootstrap and audit session;
- *  - on a user's desktop, through `launchctl asuser <uid>`.
+ *  - on a user's desktop, through `launchctl asuser <uid>`;
+ *  - at the login window, not at all: the same code runs there as a LaunchAgent macOS starts in
+ *    the login window's session (run_loginwindow_agent), and starts the host directly. A worker
+ *    put there with `launchctl bsexec` had no window server session on macOS 27, so it could
+ *    neither capture nor send input and hung setting up input.
  *
  * Neither changes the worker's user, so it stays root and its pairing state stays in one
  * root-only place whoever is logged in. When the console changes hands (login, logout, fast user
@@ -22,6 +24,7 @@
 
 // platform includes
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <SystemConfiguration/SystemConfiguration.h>
 #include <dispatch/dispatch.h>
@@ -33,6 +36,7 @@
 #include <sys/proc.h>
 #include <sys/proc_info.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -70,6 +74,8 @@ namespace platf::macos {
     /// A worker that lives at least this long is considered to have started properly.
     constexpr auto healthy_uptime = 30s;
 
+    const char *g_log_role = "supervisor";
+
     void log(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
     void log(const char *format, ...) {
@@ -79,7 +85,7 @@ namespace platf::macos {
       localtime_r(&now, &local);
       std::strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S", &local);
 
-      std::fprintf(stderr, "[%s] supervisor: ", stamp);
+      std::fprintf(stderr, "[%s] %s: ", stamp, g_log_role);
       va_list args;
       va_start(args, format);
       std::vfprintf(stderr, format, args);
@@ -184,12 +190,66 @@ namespace platf::macos {
       return pid > 0 && (kill(pid, 0) == 0 || errno == EPERM);
     }
 
+    /// Whether a process was started with this argument (read through KERN_PROCARGS2; root can
+    /// read any process's).
+    bool has_argument(pid_t pid, const char *wanted) {
+      int mib[3] = {CTL_KERN, KERN_PROCARGS2, pid};
+      size_t size = 0;
+      if (sysctl(mib, 3, nullptr, &size, nullptr, 0) != 0 || size < sizeof(int)) {
+        return false;
+      }
+      std::vector<char> buffer(size);
+      if (sysctl(mib, 3, buffer.data(), &size, nullptr, 0) != 0 || size < sizeof(int)) {
+        return false;
+      }
+      int argc = 0;
+      std::memcpy(&argc, buffer.data(), sizeof argc);
+      const char *p = buffer.data() + sizeof argc;
+      const char *end = buffer.data() + size;
+      // The executable path, then padding, then argc arguments.
+      p += strnlen(p, end - p);
+      while (p < end && *p == '\0') {
+        ++p;
+      }
+      for (int i = 0; i < argc && p < end; ++i) {
+        const auto length = strnlen(p, end - p);
+        if (std::strncmp(p, wanted, length) == 0 && wanted[length] == '\0') {
+          return true;
+        }
+        p += length + 1;
+      }
+      return false;
+    }
+
+    /// The login window's agent, or the host it started: the daemon leaves both alone.
+    bool belongs_to_loginwindow_agent(pid_t pid) {
+      if (has_argument(pid, loginwindow_agent_flag)) {
+        return true;
+      }
+      proc_bsdinfo info {};
+      return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof info) == static_cast<int>(sizeof info) &&
+             info.pbi_ppid > 1 && has_argument(static_cast<pid_t>(info.pbi_ppid), loginwindow_agent_flag);
+    }
+
+    /// Whether the session this process is in is the one on the console.
+    bool own_session_on_console() {
+      CFDictionaryRef session = CGSessionCopyCurrentDictionary();
+      if (session == nullptr) {
+        return false;
+      }
+      auto value = (CFBooleanRef) CFDictionaryGetValue(session, kCGSessionOnConsoleKey);
+      const bool on_console = value != nullptr && CFBooleanGetValue(value);
+      CFRelease(session);
+      return on_console;
+    }
+
     /// Ends every other process running this executable: a worker left behind by a supervisor that
-    /// crashed, or a copy someone started by hand. Either would hold the host's ports.
+    /// crashed, or a copy someone started by hand. Either would hold the host's ports. The login
+    /// window agent's own processes aren't strays.
     void stop_strays(const std::string &exe) {
       std::vector<pid_t> strays;
       for (pid_t pid : all_pids()) {
-        if (pid == getpid() || pid <= 1) {
+        if (pid == getpid() || pid <= 1 || belongs_to_loginwindow_agent(pid)) {
           continue;
         }
         char path[PROC_PIDPATHINFO_MAXSIZE] = {};
@@ -228,6 +288,9 @@ namespace platf::macos {
     struct supervisor_t {
       std::string exe;
       std::vector<std::string> worker_args;
+      /// The LaunchAgent in a login window session, rather than the LaunchDaemon: it runs the host
+      /// only while the login window is on the console, and starts it directly, in its own session.
+      bool loginwindow_agent = false;
       /// Join a user's session the way the login window's is joined (bsexec on its loginwindow)
       /// instead of with launchctl asuser.
       bool user_spawn_bsexec = false;
@@ -269,10 +332,15 @@ namespace platf::macos {
       /// Starts a worker in this session. False if the session isn't ready for one yet.
       bool spawn(const session_t &session) {
         std::vector<std::string> args;
-        if (session.login_window || user_spawn_bsexec) {
+        if (loginwindow_agent) {
+          args = {exe};
+        } else if (session.login_window) {
+          log_once("the login window is on the console; its LaunchAgent runs the host there");
+          return false;
+        } else if (user_spawn_bsexec) {
           // bsexec joins the session of a process in it: that session's loginwindow, which runs as
           // root at the login window and as the user on their desktop.
-          auto loginwindow = loginwindow_for(session.login_window ? 0 : session.uid);
+          auto loginwindow = loginwindow_for(session.uid);
           if (!loginwindow) {
             log_once("no loginwindow process for " + session.describe() + " yet; waiting");
             return false;
@@ -328,7 +396,7 @@ namespace platf::macos {
         worker = pid;
         worker_session = session;
         worker_started = clock::now();
-        log("started the host in %s (pid %d, via %s)", session.describe().c_str(), pid, args[1].c_str());
+        log("started the host in %s (pid %d, via %s)", session.describe().c_str(), pid, loginwindow_agent ? "the login window's agent" : args[1].c_str());
         return true;
       }
 
@@ -404,7 +472,9 @@ namespace platf::macos {
           while (waitpid(-1, nullptr, WNOHANG) > 0) {}
         }
         worker = -1;
-        stop_strays(exe);
+        if (!loginwindow_agent) {
+          stop_strays(exe);
+        }
       }
 
       void reconcile() {
@@ -422,13 +492,16 @@ namespace platf::macos {
           have_console = true;
         }
 
-        if (worker > 0 && !(worker_session == console)) {
+        // The daemon serves users' desktops; the login window's agent, the login window, and only
+        // its own: an earlier login window session can outlive fast user switching.
+        const bool ours = loginwindow_agent ? console.login_window && own_session_on_console() : !console.login_window;
+        if (worker > 0 && !(worker_session == console && ours)) {
           stop_worker(("the console moved to " + console.describe()).c_str());
           quick_failures = 0;
           next_attempt = now;
         }
 
-        if (worker <= 0 && now >= next_attempt && now - console_since >= settle_time) {
+        if (ours && worker <= 0 && now >= next_attempt && now - console_since >= settle_time) {
           if (!spawn(console)) {
             next_attempt = now + 2s;
           }
@@ -474,16 +547,33 @@ namespace platf::macos {
     }
   }  // namespace
 
+  namespace {
+    int run_supervisor(int argc, char *argv[], bool loginwindow_agent);
+  }
+
   int run_session_supervisor(int argc, char *argv[]) {
+    return run_supervisor(argc, argv, false);
+  }
+
+  int run_loginwindow_agent(int argc, char *argv[]) {
+    return run_supervisor(argc, argv, true);
+  }
+
+  namespace {
+  int run_supervisor(int argc, char *argv[], bool loginwindow_agent) {
     if (geteuid() != 0) {
       std::fprintf(stderr, "The session supervisor runs as root, from launchd (see packaging/macos-host).\n");
       return 1;
+    }
+    if (loginwindow_agent) {
+      g_log_role = "login window agent";
     }
 
     mkdir(log_directory, 0755);
     umask(022);
 
     supervisor_t supervisor;
+    supervisor.loginwindow_agent = loginwindow_agent;
     supervisor.exe = executable_path();
     if (supervisor.exe.empty()) {
       log("couldn't find this executable's path");
@@ -493,7 +583,7 @@ namespace platf::macos {
     bool allow_sleep = false;
     for (int i = 1; i < argc; ++i) {
       std::string arg {argv[i]};
-      if (arg == supervisor_flag) {
+      if (arg == supervisor_flag || arg == loginwindow_agent_flag) {
         continue;
       }
       if (arg == "--allow-sleep") {
@@ -510,8 +600,11 @@ namespace platf::macos {
 
     log("starting (%s)", supervisor.exe.c_str());
     g_supervisor = &supervisor;
-    supervisor.hold_awake(allow_sleep);
-    stop_strays(supervisor.exe);
+    if (!loginwindow_agent) {
+      // The daemon keeps the Mac awake and clears up; the agent only lives while a login window does.
+      supervisor.hold_awake(allow_sleep);
+      stop_strays(supervisor.exe);
+    }
 
     // Signals arrive as run loop events, so stopping never races a reconcile. Blocks copy what
     // they capture, so they hold a pointer to the supervisor rather than a const copy of it.
@@ -560,4 +653,5 @@ namespace platf::macos {
     CFRunLoopRun();
     return 0;
   }
+  }  // namespace
 }  // namespace platf::macos

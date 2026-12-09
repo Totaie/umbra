@@ -17,6 +17,7 @@ launchctl bootout "system/$LABEL-update" 2>/dev/null || true
 launchctl bootout "system/$LABEL" 2>/dev/null || true
 pkill -x UmbraHost 2>/dev/null || true
 rm -f "/Library/LaunchDaemons/$LABEL.plist" "/Library/LaunchDaemons/$LABEL-update.plist"
+rm -f "/Library/LaunchAgents/$LABEL.loginwindow.plist"
 rm -f "$DATA/update.sh" "$DATA/installed-version"
 
 fw=/usr/libexec/ApplicationFirewall/socketfilterfw

@@ -11,6 +11,8 @@
 // standard includes
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <cstdio>
+#include <cstdlib>
 #include <mutex>
 
 // platform includes
@@ -73,6 +75,14 @@ namespace platf {
       if (session == nullptr) {
         BOOST_LOG(error) << "This process has no window server session: it can't capture the screen or send input. "
                             "Under the LaunchDaemon, see /Library/Logs/Umbra Host/supervisor.log"sv;
+        // Under a supervisor, stop rather than carry on: setting up input then waits forever on
+        // a lock inside SkyLight, and a host that hangs before listening looks like nothing at
+        // all. Exiting shows in the supervisor's log, which starts it again.
+        if (supervised) {
+          std::fprintf(stderr, "No window server session in %s; exiting.\n", supervised);
+          std::fflush(stderr);
+          std::_Exit(3);
+        }
         return;
       }
       auto flag = [&](CFStringRef key) {

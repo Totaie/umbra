@@ -42,8 +42,11 @@ Both settings apply to every account and to the login window. If the app isn't i
 `--macos-session-supervisor`, as root. The supervisor never captures anything itself. macOS only
 lets a process inside a login session see that session's screen and send it input, so:
 
-- **At the login window**, the supervisor starts the host inside the login window's session
-  (`launchctl bsexec` on its `loginwindow`).
+- **At the login window**, a LaunchAgent,
+  `/Library/LaunchAgents/dev.totaie.umbra.host.loginwindow.plist` (`LimitLoadToSessionType
+  LoginWindow`), runs the host. macOS starts it in each login window session, so the host has
+  that session's window server connection. A host started there from outside (`launchctl
+  bsexec`) had none on macOS 27 and couldn't capture or send input.
 - **When someone is logged in**, it starts the host inside that user's session
   (`launchctl asuser`).
 - **When the console changes hands**, it stops the old host and starts one in the new session.
