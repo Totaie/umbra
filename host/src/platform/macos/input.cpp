@@ -34,6 +34,8 @@ constexpr std::chrono::milliseconds MULTICLICK_DELAY_MS(500);
 namespace platf {
   using namespace std::literals;
 
+  static CGFloat display_scaling(CGDirectDisplayID display);
+
   constexpr int WHEEL_DELTA = 120;
   constexpr double DEFAULT_SCROLLWHEEL_SCALING = 0.3125;
   constexpr int DEFAULT_SCROLL_LINES_PER_DETENT = 5;
@@ -361,6 +363,9 @@ const KeyCodeMap kKeyCodesMap[] = {
     // Creating a new event every time to avoid any reuse risk
     const auto macos_input = static_cast<macos_input_t *>(input.get());
     const auto snapshot_event = CGEventCreate(macos_input->source);
+    if (snapshot_event == nullptr) {
+      return util::point_t {0, 0};
+    }
     const auto current = CGEventGetLocation(snapshot_event);
     CFRelease(snapshot_event);
     return util::point_t {
@@ -381,6 +386,12 @@ const KeyCodeMap kKeyCodesMap[] = {
 
     const auto macos_input = static_cast<macos_input_t *>(input.get());
     const auto display = macos_input->display;
+    if (macos_input->mouse_event == nullptr) {
+      macos_input->mouse_event = CGEventCreate(macos_input->source);
+      if (macos_input->mouse_event == nullptr) {
+        return;
+      }
+    }
     const auto event = macos_input->mouse_event;
 
     // get display bounds for current display
@@ -444,7 +455,10 @@ const KeyCodeMap kKeyCodesMap[] = {
     const float y
   ) {
     const auto macos_input = static_cast<macos_input_t *>(input.get());
-    const auto scaling = macos_input->displayScaling;
+    if (macos_input->displayScaling <= 0) {
+      macos_input->displayScaling = display_scaling(macos_input->display);
+    }
+    const auto scaling = macos_input->displayScaling > 0 ? macos_input->displayScaling : 1;
     const auto display = macos_input->display;
 
     auto location = util::point_t {x * scaling, y * scaling};
@@ -611,6 +625,20 @@ const KeyCodeMap kKeyCodesMap[] = {
     // Unimplemented
   }
 
+  /**
+   * @brief Points per pixel of a display: input coordinates are in points.
+   * @return The factor, or 0 when macOS has no mode for the display (yet).
+   */
+  static CGFloat display_scaling(CGDirectDisplayID display) {
+    const CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
+    if (mode == nullptr) {
+      return 0;
+    }
+    const auto pixels = CGDisplayModeGetPixelWidth(mode);
+    CFRelease(mode);
+    return pixels > 0 ? (CGFloat) CGDisplayPixelsWide(display) / (CGFloat) pixels : 0;
+  }
+
   input_t input() {
     input_t result {new macos_input_t()};
 
@@ -638,10 +666,11 @@ const KeyCodeMap kKeyCodesMap[] = {
       }
     }
 
-    // Input coordinates are based on the virtual resolution not the physical, so we need the scaling factor
-    const CGDisplayModeRef mode = CGDisplayCopyDisplayMode(macos_input->display);
-    macos_input->displayScaling = ((CGFloat) CGDisplayPixelsWide(macos_input->display)) / ((CGFloat) CGDisplayModeGetPixelWidth(mode));
-    CFRelease(mode);
+    // Input coordinates are based on the virtual resolution not the physical, so we need the
+    // scaling factor. At the login window macOS can have no mode for the display yet: then
+    // it is worked out on the first pointer move instead (abs_mouse). Releasing the NULL
+    // mode crashed the host there, so it never ran at the login window or after "Switch User".
+    macos_input->displayScaling = display_scaling(macos_input->display);
 
     macos_input->source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
     macos_input->keyboard_source = CGEventSourceCreate(kCGEventSourceStatePrivate);
@@ -663,9 +692,11 @@ const KeyCodeMap kKeyCodesMap[] = {
   void freeInput(void *p) {
     const auto *input = static_cast<macos_input_t *>(p);
 
-    CFRelease(input->source);
-    CFRelease(input->keyboard_source);
-    CFRelease(input->mouse_event);
+    for (CFTypeRef object : {(CFTypeRef) input->source, (CFTypeRef) input->keyboard_source, (CFTypeRef) input->mouse_event}) {
+      if (object != nullptr) {
+        CFRelease(object);
+      }
+    }
 
     delete input;
   }
