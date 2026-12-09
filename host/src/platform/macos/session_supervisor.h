@@ -12,6 +12,17 @@ namespace platf::macos {
   /// starts inside each login window session (LimitLoadToSessionType LoginWindow).
   inline constexpr const char *loginwindow_agent_flag = "--macos-loginwindow-agent";
 
+  /// The argument that runs one input probe (see run_input_probe) instead of the host.
+  inline constexpr const char *input_probe_flag = "--macos-input-probe";
+
+  /**
+   * Tries one way of making input events: argv[2] is the variant (0 to 3). The host runs each
+   * in a child process before it makes any input events itself, because at the login window
+   * on macOS 27 making an event hung the host for good, deep in SkyLight, before it was reachable.
+   * Exits 0 when the variant made and posted an event.
+   */
+  int run_input_probe(int argc, char *argv[]);
+
   /// The environment variable a supervised worker is started with, naming its session.
   inline constexpr const char *worker_session_env = "UMBRA_HOST_SESSION";
 

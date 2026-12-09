@@ -266,6 +266,10 @@ int main(int argc, char *argv[]) {
   if (argc > 1 && std::string_view {argv[1]} == platf::macos::supervisor_flag) {
     return platf::macos::run_session_supervisor(argc, argv);
   }
+  // The host trying one way of making input events, in a child it can kill if it hangs.
+  if (argc > 1 && std::string_view {argv[1]} == platf::macos::input_probe_flag) {
+    return platf::macos::run_input_probe(argc, argv);
+  }
   // The LaunchAgent in each login window session: keeps a host running at the login window.
   if (argc > 1 && std::string_view {argv[1]} == platf::macos::loginwindow_agent_flag) {
     return platf::macos::run_loginwindow_agent(argc, argv);

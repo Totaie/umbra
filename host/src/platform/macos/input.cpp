@@ -4,10 +4,17 @@
  */
 // standard includes
 #include <algorithm>
+#include <atomic>
+#include <climits>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <utility>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <memory>
 #include <thread>
 
 // platform includes
@@ -15,7 +22,12 @@
 #import <Carbon/Carbon.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/hidsystem/IOLLEvent.h>
+#include <mach-o/dyld.h>
 #include <mach/mach.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 // local includes
 #include "src/config.h"
@@ -23,7 +35,10 @@
 #include "src/input.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
+#include "src/platform/macos/session_supervisor.h"
 #include "src/utility.h"
+
+extern char **environ;
 
 /**
  * @brief Delay for a double click, in milliseconds.
@@ -42,6 +57,7 @@ namespace platf {
 
   struct macos_input_t {
   public:
+    bool disabled {};  // macOS takes no input events from this process: stream the picture only
     CGDirectDisplayID display {};
     CGFloat displayScaling {};
     CGEventSourceRef source {};
@@ -297,6 +313,9 @@ const KeyCodeMap kKeyCodesMap[] = {
   }
 
   void keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
+    if (static_cast<macos_input_t *>(input.get())->disabled) {
+      return;
+    }
     auto key = keysym(modcode);
 
     BOOST_LOG(debug) << "got keycode: 0x"sv << std::hex << modcode << ", translated to: 0x" << std::hex << key << ", release:" << release;
@@ -360,6 +379,9 @@ const KeyCodeMap kKeyCodesMap[] = {
 
   // returns current mouse location:
   util::point_t get_mouse_loc(input_t &input) {
+    if (static_cast<macos_input_t *>(input.get())->disabled) {
+      return util::point_t {0, 0};
+    }
     // Creating a new event every time to avoid any reuse risk
     const auto macos_input = static_cast<macos_input_t *>(input.get());
     const auto snapshot_event = CGEventCreate(macos_input->source);
@@ -382,6 +404,9 @@ const KeyCodeMap kKeyCodesMap[] = {
     const util::point_t previous_location,
     const int click_count
   ) {
+    if (static_cast<macos_input_t *>(input.get())->disabled) {
+      return;
+    }
     BOOST_LOG(debug) << "mouse_event: "sv << button << ", type: "sv << type << ", location:"sv << raw_location.x << ":"sv << raw_location.y << " click_count: "sv << click_count;
 
     const auto macos_input = static_cast<macos_input_t *>(input.get());
@@ -545,6 +570,9 @@ const KeyCodeMap kKeyCodesMap[] = {
   }
 
   void post_scroll(input_t &input, const int wheelY, const int wheelX) {
+    if (static_cast<macos_input_t *>(input.get())->disabled) {
+      return;
+    }
     if (wheelY == 0 && wheelX == 0) {
       return;
     }
@@ -639,6 +667,81 @@ const KeyCodeMap kKeyCodesMap[] = {
     return pixels > 0 ? (CGFloat) CGDisplayPixelsWide(display) / (CGFloat) pixels : 0;
   }
 
+  namespace {
+    constexpr int event_variants = 4;
+
+    const char *variant_name(int variant) {
+      switch (variant) {
+        case 0: return "HID system state source";
+        case 1: return "combined session state source";
+        case 2: return "private state source";
+        default: return "no event source";
+      }
+    }
+
+    /// The pointer and keyboard sources for a variant. Variant 0 is the host's usual pair.
+    std::pair<CGEventSourceRef, CGEventSourceRef> variant_sources(int variant) {
+      switch (variant) {
+        case 0: return {CGEventSourceCreate(kCGEventSourceStateHIDSystemState), CGEventSourceCreate(kCGEventSourceStatePrivate)};
+        case 1: return {CGEventSourceCreate(kCGEventSourceStateCombinedSessionState), CGEventSourceCreate(kCGEventSourceStateCombinedSessionState)};
+        case 2: return {CGEventSourceCreate(kCGEventSourceStatePrivate), CGEventSourceCreate(kCGEventSourceStatePrivate)};
+        default: return {nullptr, nullptr};
+      }
+    }
+
+    /// Runs `UmbraHost --macos-input-probe <variant>`: 1 if it worked, 0 if it failed, -1 if it hung.
+    int probe_variant(const std::string &exe, int variant) {
+      std::string flag = platf::macos::input_probe_flag;
+      std::string number = std::to_string(variant);
+      std::string path = exe;
+      char *argv[] = {path.data(), flag.data(), number.data(), nullptr};
+      pid_t pid = -1;
+      if (posix_spawn(&pid, path.c_str(), nullptr, nullptr, argv, environ) != 0) {
+        return 0;
+      }
+      const auto deadline = std::chrono::steady_clock::now() + 3s;
+      int status = 0;
+      while (true) {
+        const pid_t done = waitpid(pid, &status, WNOHANG);
+        if (done == pid) {
+          return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 1 : 0;
+        }
+        if (done < 0) {
+          return 0;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+          kill(pid, SIGKILL);
+          waitpid(pid, &status, 0);
+          return -1;
+        }
+        std::this_thread::sleep_for(20ms);
+      }
+    }
+
+    /**
+     * Picks how to make input events, trying each way in a child process first. At the login
+     * window on macOS 27 the usual way hung the host for good (SLEventCreate waits on a SkyLight
+     * lock forever), before it was listening, so the Mac stayed offline. -1 if none works.
+     */
+    int choose_event_variant() {
+      char buffer[PATH_MAX];
+      uint32_t size = sizeof(buffer);
+      if (_NSGetExecutablePath(buffer, &size) != 0) {
+        return 0;
+      }
+      const std::string exe = buffer;
+      for (int variant = 0; variant < event_variants; ++variant) {
+        const int outcome = probe_variant(exe, variant);
+        if (outcome == 1) {
+          BOOST_LOG(info) << "macOS input: using the "sv << variant_name(variant);
+          return variant;
+        }
+        BOOST_LOG(warning) << "macOS input: the "sv << variant_name(variant) << (outcome < 0 ? " hung"sv : " failed"sv);
+      }
+      return -1;
+    }
+  }  // namespace
+
   input_t input() {
     input_t result {new macos_input_t()};
 
@@ -672,13 +775,30 @@ const KeyCodeMap kKeyCodesMap[] = {
     // mode crashed the host there, so it never ran at the login window or after "Switch User".
     macos_input->displayScaling = display_scaling(macos_input->display);
 
-    macos_input->source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
-    macos_input->keyboard_source = CGEventSourceCreate(kCGEventSourceStatePrivate);
     macos_input->scroll_lines_per_detent = get_scroll_lines_per_detent(macos_input->scrollwheel_scaling);
-
     macos_input->kb_flags = 0;
 
+    const int variant = choose_event_variant();
+    if (variant < 0) {
+      BOOST_LOG(error) << "macOS input: no way of sending input works in this session; streaming the picture without mouse or keyboard"sv;
+      macos_input->disabled = true;
+      return result;
+    }
+    // The probe worked in a child; if making events still hangs here, exit so the supervisor
+    // starts the host again, rather than stay unreachable.
+    auto ready = std::make_shared<std::atomic<bool>>(false);
+    std::thread([ready, variant] {
+      std::this_thread::sleep_for(10s);
+      if (!ready->load()) {
+        std::fprintf(stderr, "macOS input: hung setting up the %s; exiting so the host is restarted\n", variant_name(variant));
+        std::_Exit(4);
+      }
+    }).detach();
+    const auto sources = variant_sources(variant);
+    macos_input->source = sources.first;
+    macos_input->keyboard_source = sources.second;
     macos_input->mouse_event = CGEventCreate(macos_input->source);
+    ready->store(true);
     macos_input->mouse_down[0] = false;
     macos_input->mouse_down[1] = false;
     macos_input->mouse_down[2] = false;
@@ -717,3 +837,32 @@ const KeyCodeMap kKeyCodesMap[] = {
     return 0;
   }
 }  // namespace platf
+
+namespace platf::macos {
+  int run_input_probe(int argc, char *argv[]) {
+    const int variant = argc > 2 ? std::atoi(argv[2]) : 0;
+    const auto [source, keyboard_source] = platf::variant_sources(variant);
+    if (variant < 3 && (source == nullptr || keyboard_source == nullptr)) {
+      return 2;
+    }
+    CGEventRef snapshot = CGEventCreate(source);
+    if (snapshot == nullptr) {
+      return 3;
+    }
+    const CGPoint here = CGEventGetLocation(snapshot);
+    CFRelease(snapshot);
+    // A pointer move to where the pointer already is: posts an event without moving anything.
+    CGEventRef move = CGEventCreateMouseEvent(source, kCGEventMouseMoved, here, kCGMouseButtonLeft);
+    if (move == nullptr) {
+      return 4;
+    }
+    CGEventPost(kCGHIDEventTap, move);
+    CFRelease(move);
+    CGEventRef key = CGEventCreateKeyboardEvent(keyboard_source, kVK_Shift, false);
+    if (key == nullptr) {
+      return 5;
+    }
+    CFRelease(key);
+    return 0;
+  }
+}  // namespace platf::macos
