@@ -34,6 +34,14 @@ running host, and restarts it (at most once in ten minutes) when, twice in a row
 
 `journalctl --user -u umbra-host-health` shows each repair and why.
 
+**On a machine that runs short of memory** (a local model, say), keep the desktop's own
+input and capture path out of swap and ahead of everything else for the CPU, or clicks
+wait for pages to come back from disk. The unit does it for the host; once, for KWin
+and PipeWire:
+
+    systemctl --user set-property plasma-kwin_wayland.service MemorySwapMax=0 CPUWeight=1000
+    systemctl --user set-property pipewire.service MemorySwapMax=0 CPUWeight=500
+
 The host waits for the desktop before starting: until systemd's environment names a
 display whose socket exists and, on Plasma, KWin is running. Started any earlier, it
 would find nothing to capture.

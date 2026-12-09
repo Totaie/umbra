@@ -33,6 +33,12 @@ ExecStartPre=/bin/sleep 3
 ExecStart=%h/.local/opt/umbra-host/bin/sunshine
 Restart=on-failure
 RestartSec=5s
+# Keep the host in memory and first in line for the CPU. Clicks and frames pass through it,
+# and with a large model filling RAM it had half its memory in swap: every click waited for
+# a page to be read back from disk. Do the same for KWin and PipeWire, which input and
+# capture also pass through (packaging/linux-host/README.md).
+MemorySwapMax=0
+CPUWeight=1000
 # The wait above lasts as long as the desktop takes; don't fail the start meanwhile.
 TimeoutStartSec=infinity
 
