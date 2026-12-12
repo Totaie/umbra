@@ -66,6 +66,8 @@ bool SdlAudioRenderer::prepareForPlayback(const OPUS_MULTISTREAM_CONFIGURATION* 
                 "SDL audio driver: %s",
                 SDL_GetCurrentAudioDriver());
 
+    m_DeviceBufferMs = have.samples * 1000 / have.freq;
+
     // Start playback
     SDL_PauseAudioDevice(m_AudioDevice, 0);
 
@@ -100,9 +102,42 @@ bool SdlAudioRenderer::submitAudio(int bytesWritten)
         return true;
     }
 
-    // Don't queue if there's already more than 30 ms of audio data waiting
-    // in Umbra's audio queue.
-    if (LiGetPendingAudioDuration() > 30) {
+    // Adaptive jitter buffer. The device holds 10-15 ms, enough on a LAN; over the internet
+    // packets arrive unevenly (one remote link swung 22-67 ms), the queue runs dry between
+    // bursts and every gap is a crackle. When it has run dry - the time since the last frame
+    // is longer than what was queued then plus the device's own buffer - hold more before
+    // playing: pause, fill to the new target, play. While it stays fed, ease back down.
+    const Uint64 nowMs = SDL_GetTicks();
+    const Uint32 queuedMs = SDL_GetQueuedAudioSize(m_AudioDevice) / m_FrameSize * m_FrameDurationMs;
+    if (m_LastSubmitMs != 0 && !m_Priming &&
+        nowMs - m_LastSubmitMs > (Uint64) m_QueuedAfterLastMs + m_DeviceBufferMs + m_FrameDurationMs) {
+        const Uint32 gapMs = (Uint32) (nowMs - m_LastSubmitMs);
+        m_TargetMs = SDL_min(120u, SDL_max(m_TargetMs + 15, SDL_min(gapMs, 60u)));
+        m_Priming = true;
+        m_LastDryMs = nowMs;
+        m_LastEaseMs = nowMs;
+        SDL_PauseAudioDevice(m_AudioDevice, 1);
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "Audio ran dry (%u ms between frames); now buffering %u ms",
+                    gapMs, m_TargetMs);
+    }
+    else if (m_TargetMs > 0 && nowMs - m_LastDryMs > 60000 && nowMs - m_LastEaseMs > 60000) {
+        m_TargetMs = m_TargetMs > 10 ? m_TargetMs - 10 : 0;
+        m_LastEaseMs = nowMs;
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "Audio steady for a minute; now buffering %u ms",
+                    m_TargetMs);
+    }
+    if (m_Priming && queuedMs >= m_TargetMs) {
+        m_Priming = false;
+        SDL_PauseAudioDevice(m_AudioDevice, 0);
+    }
+    m_LastSubmitMs = nowMs;
+
+    // Don't queue if there's already more audio waiting in Umbra's audio queue than the
+    // buffer is meant to hold (30 ms when there's no extra buffering).
+    if (LiGetPendingAudioDuration() > (int) SDL_max(30u, m_TargetMs)) {
+        m_QueuedAfterLastMs = queuedMs;
         return true;
     }
 
@@ -116,8 +151,9 @@ bool SdlAudioRenderer::submitAudio(int bytesWritten)
             return false;
         }
 
-        // Only queue more samples where there is 50 ms or less in SDL's queue
-        if (SDL_GetQueuedAudioSize(m_AudioDevice) / m_FrameSize * m_FrameDurationMs <= 50) {
+        // Only queue more samples where there is 50 ms (or the jitter buffer and 30 ms
+        // more) or less in SDL's queue. Paused while it fills, the queue won't drain.
+        if (m_Priming || SDL_GetQueuedAudioSize(m_AudioDevice) / m_FrameSize * m_FrameDurationMs <= SDL_max(50u, m_TargetMs + 30)) {
             break;
         }
 
@@ -128,6 +164,11 @@ bool SdlAudioRenderer::submitAudio(int bytesWritten)
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                      "Failed to queue audio sample: %s",
                      SDL_GetError());
+    }
+    m_QueuedAfterLastMs = SDL_GetQueuedAudioSize(m_AudioDevice) / m_FrameSize * m_FrameDurationMs;
+    if (m_Priming && m_QueuedAfterLastMs >= m_TargetMs) {
+        m_Priming = false;
+        SDL_PauseAudioDevice(m_AudioDevice, 0);
     }
 
     return true;
