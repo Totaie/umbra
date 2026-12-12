@@ -11,6 +11,8 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <future>
@@ -20,6 +22,7 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <sstream>
 #include <system_error>
 #include <thread>
 #include <type_traits>
@@ -696,7 +699,13 @@ namespace stream {
       int clean_ticks = 0;  ///< Seconds in a row with nothing wrong
       bool last_was_cut = false;
       std::chrono::steady_clock::time_point remembered_at {};  ///< When current_kbps was last remembered
+      std::uint64_t bytes_seen = 0;
+      int busiest_kbps = 0;  ///< The most sent in one second since the last change
     } abr;
+
+    // What this machine's uplink carries when it shapes it (uplink_shaper_kbps), for a remote
+    // client; 0 when unknown. Caps the bitrate and the pacer.
+    int uplink_kbps = 0;
 
 #ifdef _WIN32
     struct {
@@ -823,15 +832,17 @@ namespace stream {
       if (!client_uuid.empty() && session->device_uuid != client_uuid) {
         continue;
       }
+      // A shaped uplink caps whatever the client picks (see uplink_shaper_kbps).
+      const int kbps = session->uplink_kbps > 0 ? std::min(bitrate_kbps, std::max(2500, (session->uplink_kbps * 7 / 10) / 500 * 500)) : bitrate_kbps;
       // Keep the session metadata (runtime sessions API, history, stats) in sync with the
       // value the encoder thread will adopt from the event below.
-      session->config.monitor.bitrate = bitrate_kbps;
-      session->config.monitor.client_requested_bitrate = bitrate_kbps;
-      session->video.bitrate_events->raise(bitrate_kbps);
+      session->config.monitor.bitrate = kbps;
+      session->config.monitor.client_requested_bitrate = kbps;
+      session->video.bitrate_events->raise(kbps);
       // The client's choice (a preset from its menu, or its own controller) is the new
       // ceiling for the host's adaptation, and where it starts from.
-      session->abr.ceiling_kbps = bitrate_kbps;
-      session->abr.current_kbps = bitrate_kbps;
+      session->abr.ceiling_kbps = kbps;
+      session->abr.current_kbps = kbps;
       session->abr.last_change = std::chrono::steady_clock::now();
       session->abr.clean_ticks = 0;
       ++updated;
@@ -1608,6 +1619,64 @@ namespace stream {
     std::map<std::string, int> steady_bitrate_kbps;
 
     constexpr int remote_start_kbps = 15000;
+
+    /**
+     * The uplink's capacity in kbps when this machine shapes its own uplink (CAKE, HTB or TBF
+     * on the default route's interface), else 0. A shaper's rate is the most a remote client
+     * can ever get: this PC's CAKE at 12 Mbit, set a little under a measured 9-14 Mbit/s
+     * upload, was passing only 12 of the 90 Mbps adaptive bitrate had climbed to on a still
+     * desktop, and the first movement filled its queue (RTT ~1 s, 10-17% lost, audio cut).
+     * Read once per session start; costs one `tc` run.
+     */
+    int uplink_shaper_kbps() {
+#ifdef __linux__
+      std::ifstream routes {"/proc/net/route"};
+      std::string line, iface;
+      std::getline(routes, line);  // header
+      while (std::getline(routes, line)) {
+        std::istringstream fields {line};
+        std::string name, destination, gateway, flags, refcnt, use, metric, mask;
+        if (fields >> name >> destination >> gateway >> flags >> refcnt >> use >> metric >> mask &&
+            destination == "00000000" && mask == "00000000") {
+          iface = name;
+          break;
+        }
+      }
+      if (iface.empty() || iface.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-.") != std::string::npos) {
+        return 0;
+      }
+      const std::string command = "tc qdisc show dev " + iface + " root 2>/dev/null";
+      FILE *pipe = popen(command.c_str(), "r");
+      if (!pipe) {
+        return 0;
+      }
+      std::string output;
+      char buffer[512];
+      while (fgets(buffer, sizeof(buffer), pipe)) {
+        output += buffer;
+      }
+      pclose(pipe);
+      // "... bandwidth 12Mbit ..." (CAKE) or "... rate 12Mbit ..." (TBF, HTB)
+      for (const char *key : {" bandwidth ", " rate "}) {
+        const auto at = output.find(key);
+        if (at == std::string::npos) {
+          continue;
+        }
+        const char *number = output.c_str() + at + std::strlen(key);
+        char *unit = nullptr;
+        const double value = std::strtod(number, &unit);
+        if (unit == number || value <= 0) {
+          continue;
+        }
+        const std::string u {unit, std::min<size_t>(4, std::strlen(unit))};
+        const double kbps = u.rfind("Gbit", 0) == 0 ? value * 1e6 : u.rfind("Mbit", 0) == 0 ? value * 1e3 : u.rfind("Kbit", 0) == 0 ? value : value / 1e3;
+        if (kbps >= 1000) {
+          return (int) kbps;
+        }
+      }
+#endif
+      return 0;
+    }
   }  // namespace
 
   /**
@@ -1644,6 +1713,7 @@ namespace stream {
     const auto idr = session->stats.idr_requests.load(std::memory_order_relaxed);
     const auto rfi = session->stats.invalidate_ref_count.load(std::memory_order_relaxed);
     const std::uint32_t rtt = session->control.peer->roundTripTime;
+    const auto bytes = session->stats.bytes_sent.load(std::memory_order_relaxed);
 
     if (first || abr.ceiling_kbps <= 0) {
       // The ceiling is what the client asked for; start() may already have set it and
@@ -1660,8 +1730,13 @@ namespace stream {
       abr.baseline_rtt_ms = rtt;
       abr.baseline_reset = now;
       abr.last_change = now;
+      abr.bytes_seen = bytes;
+      abr.busiest_kbps = 0;
       return;
     }
+    const int sent_kbps = (int) ((bytes - abr.bytes_seen) * 8 / 1000);
+    abr.bytes_seen = bytes;
+    abr.busiest_kbps = std::max(abr.busiest_kbps, sent_kbps);
 
     const auto d_packets = packets - abr.packets_seen;
     const auto d_lost = lost - abr.lost_seen;
@@ -1703,8 +1778,12 @@ namespace stream {
       const double factor = (loss >= 10.0 || abr.queued_ticks >= 4) ? 0.6 : loss >= 5.0 ? 0.7 : 0.8;
       target = std::max(floor_kbps, (int) (abr.current_kbps * factor));
     } else if (loss < 0.5 && d_packets > 0) {
-      // Back up in a few large steps rather than many small ones: each is a rebuild.
-      if (++abr.clean_ticks >= 15 && abr.current_kbps < abr.ceiling_kbps && !settling) {
+      // Back up in a few large steps rather than many small ones: each is a rebuild. Only
+      // once the stream has really sent near its rate without loss: a still desktop sends a
+      // fraction of it, proves nothing about the link, and once let this climb from 15 to
+      // 90 Mbps on a 12 Mbit uplink, to collapse at the first movement.
+      const bool link_tested = abr.busiest_kbps * 10 >= abr.current_kbps * 6;
+      if (++abr.clean_ticks >= 15 && link_tested && abr.current_kbps < abr.ceiling_kbps && !settling) {
         target = std::min(abr.ceiling_kbps, (int) (abr.current_kbps * 1.3) + 1000);
         abr.clean_ticks = 0;
       }
@@ -1713,7 +1792,8 @@ namespace stream {
     }
 
     // Thirty seconds at one rate with nothing cut is a rate this client's link carries.
-    if (now - abr.last_change >= 30s && now - abr.remembered_at >= 30s && !session->device_uuid.empty()) {
+    if (now - abr.last_change >= 30s && now - abr.remembered_at >= 30s && !session->device_uuid.empty() &&
+        abr.busiest_kbps * 10 >= abr.current_kbps * 6) {
       std::lock_guard lg {steady_bitrate_lock};
       steady_bitrate_kbps[session->device_uuid] = abr.current_kbps;
       abr.remembered_at = now;
@@ -1731,6 +1811,7 @@ namespace stream {
     abr.last_was_cut = target < abr.current_kbps;
     abr.current_kbps = target;
     abr.last_change = now;
+    abr.busiest_kbps = 0;
     session->config.monitor.bitrate = target;
     session->video.bitrate_events->raise(target);
   }
@@ -2594,6 +2675,13 @@ namespace stream {
             // dropped part of each, the client asked for another, and loss never cleared.
             // Re-read per frame, so it follows adaptive bitrate changes.
             pacing_bps = std::max<size_t>((size_t) session->config.monitor.bitrate * 1000ull * 2, 4'000'000ull);
+            // No faster than a shaped uplink drains, or a frame waits in its queue (lag) and
+            // the audio behind it with it; never under the stream's own rate plus FEC.
+            if (session->uplink_kbps > 0) {
+              const size_t drain = (size_t) session->uplink_kbps * 1000ull * 95 / 100;
+              const size_t needed = (size_t) session->config.monitor.bitrate * 1000ull * 125 / 100;
+              pacing_bps = std::max(needed, std::min(pacing_bps, drain));
+            }
           } else {
             pacing_bps = (size_t) (std::giga::num * 80 / 100);  // 80% of 1 Gbps
           }
@@ -3608,6 +3696,19 @@ namespace stream {
       // remote_start_kbps the first time, and adaptive bitrate works up from there to what
       // it asked for, which stays the ceiling.
       session.abr.ceiling_kbps = session.config.monitor.bitrate;
+      if (is_remote_address(addr_string)) {
+        // Video gets 70% of a shaped uplink: FEC adds 20% to it, and audio, input replies
+        // and the VPN's own headers need the rest.
+        if (const int uplink = uplink_shaper_kbps(); uplink > 0) {
+          session.uplink_kbps = uplink;
+          const int cap = std::max(2500, (uplink * 7 / 10) / 500 * 500);
+          if (cap < session.config.monitor.bitrate) {
+            BOOST_LOG(info) << "Remote client: this PC's uplink is shaped to "sv << uplink << " kbps, so video stays at or under "sv << cap << " kbps"sv;
+            session.config.monitor.bitrate = cap;
+            session.abr.ceiling_kbps = cap;
+          }
+        }
+      }
       if (config::video.adaptive_bitrate && is_remote_address(addr_string)) {
         int start_kbps = remote_start_kbps;
         {

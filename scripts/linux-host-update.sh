@@ -99,11 +99,15 @@ problems() {
      journalctl --user -u "$UNIT" --since "-5min" -o cat 2>/dev/null | grep -q 'Unable to find display or encoder'; then
     echo "no working capture or encoder although the desktop is up"
   fi
-  # With nobody streaming the stream's ports are closed. Held open, they belong to a
-  # session that never finished, or a child process that inherited them, and no new
-  # session can bind them ("Couldn't bind Control server").
-  if grep -q 'SUNSHINE_SERVER_FREE' <<<"$info" && ss -uan 2>/dev/null | grep -qE ':(47998|47999|48000)[[:space:]]'; then
-    echo "stream ports held with nobody streaming"
+  # The stream's ports, held by a process other than the host: a child that inherited them
+  # (wl-copy did), and no new session can bind them ("Couldn't bind Control server").
+  # Whether anyone is streaming can't be read from /serverinfo: over plain HTTP it always
+  # says SUNSHINE_SERVER_FREE, which once had this check restart the host mid-stream.
+  local main holders
+  main=$(systemctl --user show -p MainPID --value "$UNIT")
+  holders=$(ss -uanpH 2>/dev/null | grep -E ':(47998|47999|48000)[[:space:]]' | grep -oE 'pid=[0-9]+' | sort -u)
+  if [ -n "$holders" ] && [ -n "$main" ] && [ "$main" != 0 ] && grep -qv "^pid=$main\$" <<<"$holders"; then
+    echo "stream ports held by another process ($(tr '\n' ' ' <<<"$holders"))"
   fi
 }
 
