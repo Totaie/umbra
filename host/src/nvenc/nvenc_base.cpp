@@ -19,7 +19,11 @@
 // - NV_ENC_*_VER definitions where the value inside NVENCAPI_STRUCT_VERSION() was increased
 // - Incompatible struct changes in nvEncodeAPI.h (fields removed, semantics changed, etc.)
 // - Test both old and new drivers with all supported codecs
-#if !((NVENCAPI_MAJOR_VERSION == 12 && NVENCAPI_MINOR_VERSION <= 2) || (NVENCAPI_MAJOR_VERSION == 13 && NVENCAPI_MINOR_VERSION == 0))
+// 13.1 (the Linux FFmpeg bundle's headers) raised no struct version and only gave names to
+// reserved fields. Linux compiles this file but never makes one of these encoders, so it is
+// accepted there only: on Windows it still needs testing with old and new drivers.
+#if defined(__linux__) && NVENCAPI_MAJOR_VERSION == 13 && NVENCAPI_MINOR_VERSION == 1
+#elif !((NVENCAPI_MAJOR_VERSION == 12 && NVENCAPI_MINOR_VERSION <= 2) || (NVENCAPI_MAJOR_VERSION == 13 && NVENCAPI_MINOR_VERSION == 0))
   #error Check and update NVENC code for backwards compatibility!
 #endif
 
