@@ -51,6 +51,15 @@ if(NOT DEFINED FFMPEG_PREPARED_BINARIES)
         )
     endif()
 
+    # The submodule's release (May 2026) has an FFmpeg whose Vulkan encoders never free their
+    # bitstream context when closed: 8-17 MB per encoder, and adaptive bitrate makes a new one
+    # for every change, so a Linux host held 4 GB after a day. Fixed in FFmpeg 569674ac8d; this
+    # is the first release with it, on the same FFmpeg 8.1 branch. Drop this once the submodule
+    # is at or past it.
+    if(UNIX AND NOT APPLE AND NOT FREEBSD)
+        set(FFMPEG_RELEASE_TAG "v2026.724.203728")
+    endif()
+
     # Set GitHub release URL
     set(FFMPEG_GITHUB_REPO "LizardByte/build-deps")
     if(FFMPEG_RELEASE_TAG)
@@ -64,7 +73,8 @@ if(NOT DEFINED FFMPEG_PREPARED_BINARIES)
     endif()
 
     # Set extraction directory and prepared binaries path
-    set(FFMPEG_EXTRACT_DIR "${FFMPEG_DOWNLOAD_DIR}")
+    # (one per release, so an existing build directory picks up a new one)
+    set(FFMPEG_EXTRACT_DIR "${FFMPEG_VERSION_DIR}")
     set(FFMPEG_PREPARED_BINARIES "${FFMPEG_EXTRACT_DIR}/ffmpeg")
 
     # Set the archive filename based on architecture

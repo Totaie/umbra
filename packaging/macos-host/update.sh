@@ -84,7 +84,9 @@ if [[ $check_only == 1 ]]; then
   exit 0
 fi
 
-if curl -s --max-time 3 http://127.0.0.1:47989/serverinfo 2>/dev/null | grep -q 'SUNSHINE_SERVER_BUSY'; then
+# The host opens the stream's UDP ports for a session and closes them after. /serverinfo can't
+# tell: over plain HTTP it says SUNSHINE_SERVER_FREE even mid-stream.
+if lsof -nP -a -c UmbraHost -iUDP:47998-48000 >/dev/null 2>&1; then
   log "$tag is available, but someone is streaming; trying again later"
   exit 0
 fi

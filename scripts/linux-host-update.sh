@@ -64,11 +64,14 @@ running_build() {
   fi
 }
 
-# Nobody streaming: the host says SUNSHINE_SERVER_FREE on its own HTTP port.
+# Nobody streaming: the host opens the stream's UDP ports for a session and closes them after.
+# Not from /serverinfo: over plain HTTP it says SUNSHINE_SERVER_FREE even mid-stream, and an
+# update once restarted the host under someone because of it.
 host_idle() {
-  local info
-  info=$(curl -s -m 3 http://127.0.0.1:47989/serverinfo 2>/dev/null) || return 0   # not answering: restarting can only help
-  ! grep -q 'SUNSHINE_SERVER_BUSY' <<<"$info"
+  local main
+  main=$(systemctl --user show -p MainPID --value "$UNIT")
+  [ -n "$main" ] && [ "$main" != 0 ] || return 0
+  ! ss -uanpH 2>/dev/null | grep -E ':(47998|47999|48000)[[:space:]]' | grep -q "pid=$main,"
 }
 
 serverinfo() { curl -s -m 3 http://127.0.0.1:47989/serverinfo 2>/dev/null; }

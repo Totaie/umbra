@@ -381,7 +381,8 @@ namespace system_tray {
       BOOST_LOG(debug) << "System tray loop"sv;
     }
 
-    tray_exit();
+    // No tray_exit() here: the loop only ends because end_tray() called it. A second call
+    // used the notification the first had freed, and the host crashed at every shutdown.
 #endif
 
     tray_initialized = false;
