@@ -64,6 +64,9 @@ using namespace std::literals;
 // system_tray namespace
 namespace system_tray {
   static std::atomic<bool> tray_initialized = false;
+#ifndef _WIN32
+  static std::atomic<bool> tray_thread_done = false;  ///< The tray thread has nothing left to do but exit.
+#endif
   static std::atomic<bool> tray_thread_running = false;
   static std::atomic<bool> tray_thread_should_exit = false;
   static std::thread tray_thread;
@@ -408,7 +411,15 @@ namespace system_tray {
 #ifdef _WIN32
     tray_shutdown_requested = false;
 #endif
+#ifdef _WIN32
     tray_thread = std::thread(system_tray);
+#else
+    tray_thread_done = false;
+    tray_thread = std::thread([] {
+      system_tray();
+      tray_thread_done = true;
+    });
+#endif
   #endif
   }
 
@@ -435,6 +446,18 @@ namespace system_tray {
       if (tray_thread.get_id() == std::this_thread::get_id()) {
         tray_thread.detach();
       } else {
+#ifndef _WIN32
+        // Closing the last notification is a D-Bus call with a 25 second timeout. With the
+        // desktop's notification service not answering, joining held the shutdown until the
+        // 10 second watchdog crashed the host. Leave the thread behind instead.
+        for (int i = 0; i < 100 && !tray_thread_done.load(); ++i) {
+          std::this_thread::sleep_for(10ms);
+        }
+        if (!tray_thread_done.load()) {
+          tray_thread.detach();
+          return 0;
+        }
+#endif
         tray_thread.join();
       }
     }

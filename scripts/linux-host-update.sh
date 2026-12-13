@@ -67,11 +67,12 @@ running_build() {
 # Nobody streaming: the host opens the stream's UDP ports for a session and closes them after.
 # Not from /serverinfo: over plain HTTP it says SUNSHINE_SERVER_FREE even mid-stream, and an
 # update once restarted the host under someone because of it.
+#
+# Who holds the ports can't be asked: the host has file capabilities, so the kernel hides its
+# sockets' owner from ss, and a check for its PID found nobody streaming every time. Open is
+# enough: a stray child holding them is the health check's to fix.
 host_idle() {
-  local main
-  main=$(systemctl --user show -p MainPID --value "$UNIT")
-  [ -n "$main" ] && [ "$main" != 0 ] || return 0
-  ! ss -uanpH 2>/dev/null | grep -E ':(47998|47999|48000)[[:space:]]' | grep -q "pid=$main,"
+  ! ss -uanH 2>/dev/null | grep -qE ':(47998|47999|48000)[[:space:]]'
 }
 
 serverinfo() { curl -s -m 3 http://127.0.0.1:47989/serverinfo 2>/dev/null; }
