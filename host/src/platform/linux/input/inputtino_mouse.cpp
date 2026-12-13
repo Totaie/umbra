@@ -19,15 +19,38 @@ using namespace std::literals;
 
 namespace platf::mouse {
 
+  /**
+   * @brief Send the following button events to the absolute or the relative device.
+   * @details Repeats the device's last position (or moves it by nothing), which selects it in
+   * inputtino while the kernel drops the event as unchanged, so the pointer stays where it is.
+   */
+  static void select_device(input_raw_t *raw, bool absolute) {
+    auto &state = raw->mouse_buttons;
+    if (state.absolute == absolute) {
+      return;
+    }
+    if (!absolute) {
+      (*raw->mouse).move(0, 0);
+    } else if (state.last_abs) {
+      (*raw->mouse).move_abs(state.last_abs->x, state.last_abs->y, state.last_abs->width, state.last_abs->height);
+    } else {
+      return;
+    }
+    state.absolute = absolute;
+  }
+
   void move(input_raw_t *raw, int deltaX, int deltaY) {
     if (raw->mouse) {
       (*raw->mouse).move(deltaX, deltaY);
+      raw->mouse_buttons.absolute = false;
     }
   }
 
   void move_abs(input_raw_t *raw, const touch_port_t &touch_port, float x, float y) {
     if (raw->mouse) {
       (*raw->mouse).move_abs(x, y, touch_port.width, touch_port.height);
+      raw->mouse_buttons.absolute = true;
+      raw->mouse_buttons.last_abs = {x, y, touch_port.width, touch_port.height};
     }
   }
 
@@ -54,11 +77,18 @@ namespace platf::mouse {
           BOOST_LOG(warning) << "Unknown mouse button: " << button;
           return;
       }
+      // A held button stays with the device it was pressed on, even if the mouse mode changes meanwhile.
+      auto &state = raw->mouse_buttons;
+      const bool current = state.absolute;
+      const bool device = state.pressed.try_emplace(button, current).first->second;
+      select_device(raw, device);
       if (release) {
         (*raw->mouse).release(btn_type);
+        state.pressed.erase(button);
       } else {
         (*raw->mouse).press(btn_type);
       }
+      select_device(raw, current);
     }
   }
 

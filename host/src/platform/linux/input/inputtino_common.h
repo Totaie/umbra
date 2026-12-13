@@ -4,6 +4,10 @@
  */
 #pragma once
 
+// standard includes
+#include <map>
+#include <optional>
+
 // lib includes
 #include <boost/locale.hpp>
 #include <inputtino/input.hpp>
@@ -43,6 +47,22 @@ namespace platf {
     gamepad_feedback_msg_t last_rgb_led;
   };
 
+  /**
+   * Which of the virtual mouse's two devices (relative, absolute) each held button was pressed on.
+   * inputtino sends a button to whichever device moved last, so a drag that starts in one mouse mode
+   * and ends in the other would release it on the wrong device and leave it held down for good.
+   */
+  struct mouse_buttons_t {
+    struct position_t {
+      float x, y;
+      int width, height;
+    };
+
+    bool absolute = false;  ///< The device the next button event goes to (inputtino starts on the relative one).
+    std::optional<position_t> last_abs;  ///< The last absolute position, to go back to that device without moving.
+    std::map<int, bool> pressed;  ///< Held buttons, and whether each was pressed on the absolute device.
+  };
+
   struct input_raw_t {
     input_raw_t():
         mouse(inputtino::Mouse::create({
@@ -71,6 +91,7 @@ namespace platf {
     // All devices are wrapped in Result because it might be that we aren't able to create them (ex: udev permission denied)
     inputtino::Result<inputtino::Mouse> mouse;
     inputtino::Result<inputtino::Keyboard> keyboard;
+    mouse_buttons_t mouse_buttons;
 
     /**
      * A list of gamepads that are currently connected.
